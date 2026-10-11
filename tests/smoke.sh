@@ -42,6 +42,17 @@ elif check == "vsock":  # gVisor reports every seccomp denial as EPERM
         ok = False
     except OSError as e:
         ok = e.errno in (errno.EAFNOSUPPORT, errno.EPERM)
+elif check == "tunnel_abort":  # the server drops a tunnel while we are still writing
+    s = socket.create_connection(("127.0.0.1", 3128))
+    s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+    s.recv(100)
+    try:
+        for _ in range(200):
+            s.sendall(b"\0" * 65536)
+    except OSError:
+        pass
+    import time; time.sleep(0.5)
+    ok = True
 elif check == "threads":  # the filter must not break pthread_create (glibc tries clone3 first)
     import threading
     threading.Thread(target=lambda: None).start()
@@ -91,6 +102,7 @@ for backend in "${backends[@]}"; do
 	expect "plain HTTP is refused" 22 inside "curl -fsS -m 15 -o /dev/null http://example.com"
 	expect "allowlisted name resolving to 127.0.0.1 is refused" 56 inside "curl -sS -m 15 -o /dev/null https://localtest.me"
 	expect "no DNS resolution inside" 2 inside "getent hosts example.com"
+	expect "proxy relay errors stay off the agent's terminal" 1 sh -c "'$sandbox' --backend $backend -- python3 .probe.py tunnel_abort 2>&1 </dev/null | grep socat"
 	for probe in userns io_uring ptrace vsock x32; do
 		expect "seccomp: $probe denied" 0 inside "python3 .probe.py $probe"
 	done

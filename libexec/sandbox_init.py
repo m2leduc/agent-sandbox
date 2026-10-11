@@ -114,8 +114,10 @@ def start_bridge() -> None:
     to the sandbox's init instead of becoming a stray child of the agent."""
     if os.fork() == 0:
         if os.fork() == 0:
+            # stderr too: socat logs every aborted tunnel ("Connection reset by peer") at error
+            # level, which would land in the agent's TUI. Squid's access log records connections.
             devnull = os.open(os.devnull, os.O_RDWR)
-            for fd in (0, 1):
+            for fd in (0, 1, 2):
                 os.dup2(devnull, fd)
             os.execvp("socat", ["socat", f"TCP-LISTEN:{PROXY_PORT},bind=127.0.0.1,reuseaddr,fork", f"UNIX-CONNECT:{PROXY_SOCKET}"])
         os._exit(0)
