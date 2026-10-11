@@ -188,7 +188,24 @@ runsc --rootless --network=none do echo ok                    # default platform
 runsc --rootless --network=none --platform=ptrace do echo ok  # fallback platform
 ```
 
-If only the second works, set `gvisor_platform = "ptrace"` in `config.toml`.
+### gVisor on WSL2
+
+On WSL2, gVisor's default `systrap` platform panics with `failed to create a syscall
+thread`, which runsc reports as `StartRoot ... EOF`. systrap installs a seccomp filter with a
+user-notification listener in every sandboxed process. WSL's init already holds such a
+listener, so the kernel answers EBUSY. runsc's own capability probe doesn't catch this,
+because it passes a NULL filter and gets EFAULT before the kernel checks for a listener.
+
+`gvisor_platform = "auto"` (the default) probes for this and uses `ptrace` instead.
+`agent-sandbox doctor` shows the choice. If your `config.toml` came from an older install
+and still says `"systrap"`, the launcher stops with an explanation; change it to `"auto"`.
+
+ptrace costs a lot of speed. Measured in an orb: 100k `stat` calls took 0.15 s on the
+host and under bwrap, 0.44 s under gVisor systrap, and 6.8 s under gVisor ptrace. gVisor
+also lists ptrace as unsupported and slated for removal. The alternative on WSL2 is
+`"kvm"`, which needs nested virtualization (`nestedVirtualization=true` in `.wslconfig`)
+and is untested here. For day-to-day work on WSL2, use the `bwrap` backend. Use gVisor
+when host-kernel isolation matters more than speed.
 
 ## Known gaps
 
@@ -221,5 +238,7 @@ removing the seccomp filters makes the seccomp probes fail. This kernel has no x
 support, so the x32 probe can't fail here; the compiled BPF does contain libseccomp's
 x32 guard. Real Amp CLI calls worked
 through the proxy on both backends, and the OpenHands SDK's real `HookManager` blocked
-outside and allowed inside. It has not been run on WSL2 itself. Run `tests/smoke.sh`
-there first.
+outside and allowed inside. On a WSL2 machine (kernel 6.6.87.2), the bwrap backend
+passed and gVisor systrap crashed as described above. The orb reproduces that crash by
+holding a seccomp listener the way WSL's init does, and the full suite passes there with
+the automatic ptrace fallback. Run `tests/smoke.sh` on your machine to confirm.

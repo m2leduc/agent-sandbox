@@ -4,8 +4,10 @@
 # "bwrap"  = bubblewrap namespaces + Landlock (fast, default)
 # "gvisor" = gVisor runsc user-space kernel (stronger syscall isolation, slower file I/O)
 backend = "bwrap"
-# gVisor platform: "systrap" works everywhere; "kvm" is faster if WSL nested virtualization is on.
-gvisor_platform = "systrap"
+# gVisor platform. "auto" uses systrap (gVisor's default) when the kernel allows it and ptrace
+# otherwise, e.g. on WSL2, whose init holds the seccomp user-notify listener systrap needs.
+# "kvm" needs /dev/kvm (WSL2: nestedVirtualization=true in .wslconfig, user in the kvm group).
+gvisor_platform = "auto"
 
 # Inside the sandbox $HOME is an empty tmpfs; only the paths below are mounted into it.
 # The project (git root of the current directory) is always mounted read-write.

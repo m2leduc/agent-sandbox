@@ -253,6 +253,18 @@ def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env:
     ]
 
 
+def gvisor_platform(config: dict) -> str:
+    """systrap (gVisor's default) needs a seccomp user-notify listener per sandboxed process,
+    which WSL2 cannot provide because its init already holds one. ptrace works there."""
+    platform = config.get("gvisor_platform", "auto")
+    if platform == "auto":
+        return "systrap" if seccomp_policy.user_notify_available() else "ptrace"
+    if platform == "systrap" and not seccomp_policy.user_notify_available():
+        die('gvisor_platform = "systrap" cannot work on this kernel (seccomp user-notify is already taken, '
+            'as on WSL2); set it to "auto" or "ptrace" in ' + str(USER_CONFIG))
+    return platform
+
+
 def report_runsc_failure(session: Path, verbose: bool) -> None:
     """runsc exits 128 when it (not the sandboxed command) fails: show why and keep the logs."""
     logs = session / "runsc-logs"
@@ -343,9 +355,11 @@ def run(argv: list[str]) -> int:
             })
             command = bwrap_command(cmd, cwd, project, read_write, read_only, session, pass_fds[0])
         else:
-            command = gvisor_command(cmd, cwd, project, read_write, read_only, session, env, config.get("gvisor_platform", "systrap"), verbose)
+            platform = gvisor_platform(config)
+            command = gvisor_command(cmd, cwd, project, read_write, read_only, session, env, platform, verbose)
         if verbose:
-            print(f"agent-sandbox: backend={backend} project={project} hosts={hosts}", file=sys.stderr)
+            detail = f" platform={platform}" if backend == "gvisor" else ""
+            print(f"agent-sandbox: backend={backend}{detail} project={project} hosts={hosts}", file=sys.stderr)
         child = subprocess.Popen(command, env=env, pass_fds=pass_fds)
         while True:
             try:
@@ -409,6 +423,10 @@ def doctor() -> int:
     if runsc:
         version = subprocess.run([runsc, "--version"], capture_output=True, text=True).stdout.splitlines()[0]
         row("gvisor (runsc)", True, version)
+        if seccomp_policy.user_notify_available():
+            row("gvisor platform", True, "systrap (auto)")
+        else:
+            row("gvisor platform", True, "ptrace (auto): seccomp user-notify is taken (WSL2 init), so systrap would crash")
     else:
         row("gvisor (runsc)", False, "not installed (optional; see README)")
     interop = Path("/proc/sys/fs/binfmt_misc/WSLInterop")

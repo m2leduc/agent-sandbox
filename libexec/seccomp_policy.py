@@ -75,6 +75,45 @@ def _add(f, action, name, *args) -> None:
         pass  # syscall does not exist on this architecture (e.g. iopl on arm64)
 
 
+def user_notify_available() -> bool:
+    """Can this process tree install a seccomp filter with a user-notification listener?
+
+    gVisor's default systrap platform needs one per sandboxed process. On WSL2 the init
+    process already holds a listener, so the kernel answers EBUSY and runsc panics with
+    "failed to create a syscall thread"; runsc's own probe passes a NULL filter and gets
+    EFAULT before that check, so it does not notice. Probed in a throwaway child.
+    """
+    import ctypes
+    import os
+
+    pid = os.fork()
+    if pid == 0:
+        code = 2
+        try:
+            code = 0 if install_listener_filter() >= 0 else 1
+        finally:
+            os._exit(code)
+    return os.waitpid(pid, 0)[1] == 0
+
+
+def install_listener_filter() -> int:
+    """Installs an allow-all seccomp filter with FLAG_NEW_LISTENER on this process; returns
+    the listener fd, or -1. Irreversible, so call it only in a throwaway process."""
+    import ctypes
+    import os
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    allow = (ctypes.c_char * 8).from_buffer_copy((0x06).to_bytes(2, "little") + bytes(2) + (0x7FFF0000).to_bytes(4, "little"))
+
+    class Prog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+    prog = Prog(1, ctypes.addressof(allow))
+    libc.prctl(38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+    sys_seccomp = {"x86_64": 317, "aarch64": 277}[os.uname().machine]
+    return libc.syscall(sys_seccomp, 1, 8, ctypes.byref(prog))  # SET_MODE_FILTER, FLAG_NEW_LISTENER
+
+
 def oci_profile(arch: str) -> dict:
     """The same policy as an OCI `linux.seccomp` object for runsc --oci-seccomp.
 
