@@ -172,6 +172,24 @@ exits, it prints the hosts it blocked so you can add the ones you trust. Inside:
 - Amp self-update is disabled (`AMP_SKIP_UPDATE_CHECK=1`) because its binary is mounted
   read-only. Update it outside the sandbox.
 
+## Troubleshooting gVisor
+
+When runsc crashes, it reports only `urpc method "containerManager.StartRoot" failed: EOF`.
+agent-sandbox keeps runsc's logs. On failure it prints the `FATAL`/`panic` lines and saves
+the logs, plus the OCI spec with env values redacted, to
+`~/.cache/agent-sandbox/runsc-failure-*`. `--verbose` adds runsc's debug output and a
+syscall trace. Those logs contain environment values such as API keys, so redact them
+before sharing.
+
+To tell a runsc problem on this machine apart from a problem with agent-sandbox's spec:
+
+```sh
+runsc --rootless --network=none do echo ok                    # default platform (systrap)
+runsc --rootless --network=none --platform=ptrace do echo ok  # fallback platform
+```
+
+If only the second works, set `gvisor_platform = "ptrace"` in `config.toml`.
+
 ## Known gaps
 
 - **The guards catch forgetting, not a hostile repo.** Amp gives a project's

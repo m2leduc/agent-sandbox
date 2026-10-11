@@ -61,7 +61,7 @@ expect() { # expect NAME EXPECTED_EXIT COMMAND...
 		echo "ok   $name"
 	else
 		echo "FAIL $name (exit $got, want $want)"
-		sed 's/^/     /' "$work/out" | head -5
+		sed 's/^/     /' "$work/out" | head -8
 		failures=$((failures + 1))
 	fi
 }

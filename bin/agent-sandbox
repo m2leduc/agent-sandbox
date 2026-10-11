@@ -205,7 +205,7 @@ def bwrap_command(cmd, cwd, project, read_write, read_only, session: Path, secco
     return args + ["--", "/usr/bin/python3", f"{INSIDE_LIB}/sandbox_init.py", *cmd]
 
 
-def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env: dict, platform: str) -> list[str]:
+def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env: dict, platform: str, verbose: bool) -> list[str]:
     links, dirs = system_dirs()
     bundle = session / "bundle"
     rootfs = bundle / "rootfs"
@@ -246,8 +246,34 @@ def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env:
     (bundle / "config.json").write_text(json.dumps(spec, indent=1))
     return [
         "runsc", "--rootless", "--network=none", "--host-uds=open", "--oci-seccomp", "--ignore-cgroups", f"--platform={platform}",
+        # Sandbox crashes surface only as "urpc ... EOF"; the cause is in these logs.
+        f"--debug-log={session / 'runsc-logs'}/", f"--panic-log={session / 'runsc-logs' / 'panic.log'}",
+        *(["--debug", "--strace"] if verbose else []),
         f"--root={session / 'runsc'}", "run", "--bundle", str(bundle), f"agent-sandbox-{session.name}",
     ]
+
+
+def report_runsc_failure(session: Path, verbose: bool) -> None:
+    """runsc exits 128 when it (not the sandboxed command) fails: show why and keep the logs."""
+    logs = session / "runsc-logs"
+    lines = []
+    for log in sorted(logs.iterdir()) if logs.is_dir() else []:
+        for line in log.read_text(errors="replace").splitlines():
+            if any(k in line for k in ("FATAL", "panic: ", "fatal error: ")):
+                lines.append(f"{log.name}: {line.strip()}")
+    if not lines:
+        return  # the sandboxed command itself exited 128
+    keep = Path("~/.cache/agent-sandbox").expanduser() / f"runsc-failure-{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.copytree(logs, keep, dirs_exist_ok=True)
+    spec = json.loads((session / "bundle" / "config.json").read_text())
+    spec["process"]["env"] = [e.split("=", 1)[0] + "=<redacted>" for e in spec["process"]["env"]]  # API keys
+    (keep / "config.json").write_text(json.dumps(spec, indent=1))
+    print("agent-sandbox: gVisor failed to start the sandbox. Relevant log lines:", file=sys.stderr)
+    for line in lines[-15:]:
+        print(f"  {line}", file=sys.stderr)
+    print(f"  full logs and the OCI spec: {keep}  (rerun with --verbose for a syscall trace)", file=sys.stderr)
+    if verbose:
+        print("  WARNING: --verbose logs contain environment values such as API keys; redact before sharing", file=sys.stderr)
 
 
 def run(argv: list[str]) -> int:
@@ -317,13 +343,15 @@ def run(argv: list[str]) -> int:
             })
             command = bwrap_command(cmd, cwd, project, read_write, read_only, session, pass_fds[0])
         else:
-            command = gvisor_command(cmd, cwd, project, read_write, read_only, session, env, config.get("gvisor_platform", "systrap"))
+            command = gvisor_command(cmd, cwd, project, read_write, read_only, session, env, config.get("gvisor_platform", "systrap"), verbose)
         if verbose:
             print(f"agent-sandbox: backend={backend} project={project} hosts={hosts}", file=sys.stderr)
         child = subprocess.Popen(command, env=env, pass_fds=pass_fds)
         while True:
             try:
                 code = child.wait()
+                if backend == "gvisor" and code == 128:
+                    report_runsc_failure(session, verbose)
                 return 128 - code if code < 0 else code
             except KeyboardInterrupt:
                 continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
