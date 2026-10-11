@@ -1,0 +1,17 @@
+#!/bin/sh
+# Launch guard for agents without a tool-call hook API (Aider) and a second line of defence
+# for OpenHands, whose project-level .openhands/hooks.json replaces the user-level one.
+# install.sh links this file as ~/.local/share/agent-sandbox/shims/<agent> and puts that
+# directory first on PATH. Inside the sandbox it execs the real <agent>; outside it refuses.
+name=$(basename "$0")
+shims=$(cd "$(dirname "$0")" && pwd)
+
+if [ -n "$AGENT_SANDBOX_SESSION" ] &&
+	[ "$(cat /run/agent-sandbox/session/token 2>/dev/null)" = "$AGENT_SANDBOX_SESSION" ]; then
+	PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$shims" | paste -sd: -)
+	export PATH
+	exec "$name" "$@"
+fi
+
+echo "agent-sandbox: refusing to start $name outside the sandbox. Run: agent-sandbox $name $*" >&2
+exit 126

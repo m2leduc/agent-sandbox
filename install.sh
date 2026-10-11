@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Installs agent-sandbox for the current user. Re-runnable: files you changed are kept and
+# the new version is written next to them as *.new.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")" && pwd)
+config="$HOME/.config"
+shims="$HOME/.local/share/agent-sandbox/shims"
+guidance="$config/agent-sandbox/AGENTS.md"
+
+put() { # put SRC DEST [MODE]
+	mkdir -p "$(dirname "$2")"
+	if [ -e "$2" ] && ! cmp -s "$1" "$2"; then
+		install -m "${3:-644}" "$1" "$2.new"
+		echo "kept existing $2 (new version in $2.new; merge by hand)"
+	else
+		install -m "${3:-644}" "$1" "$2"
+		echo "installed $2"
+	fi
+}
+
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$repo/bin/agent-sandbox" "$HOME/.local/bin/agent-sandbox"
+echo "linked ~/.local/bin/agent-sandbox -> $repo/bin/agent-sandbox"
+put "$repo/config/config.toml" "$config/agent-sandbox/config.toml"
+put "$repo/templates/sandbox-guidance.md" "$guidance"
+
+# Amp: system plugin (local machine only) + user AGENTS.md. Neither is synced to orbs.
+put "$repo/hooks/amp/agent-sandbox-guard.ts" "${XDG_CONFIG_HOME:-$config}/amp/plugins/agent-sandbox-guard.ts"
+put "$repo/templates/sandbox-guidance.md" "$config/amp/AGENTS.md"
+
+# OpenHands: user-level PreToolUse hook + always-on user skill.
+put "$repo/hooks/openhands/hooks.json" "$HOME/.openhands/hooks.json"
+put "$repo/templates/sandbox-guidance.md" "$HOME/.openhands/skills/agent-sandbox.md"
+
+# Aider has no hook API: guidance via read:, enforcement via the launch shim below.
+if ! grep -qF "$guidance" "$HOME/.aider.conf.yml" 2>/dev/null; then
+	if grep -q '^read:' "$HOME/.aider.conf.yml" 2>/dev/null; then
+		echo "ACTION: add \"$guidance\" to the read: list in ~/.aider.conf.yml"
+	else
+		printf '\n# agent-sandbox guidance\nread: ["%s"]\n' "$guidance" >>"$HOME/.aider.conf.yml"
+		echo "added read: entry to ~/.aider.conf.yml"
+	fi
+fi
+
+for agent in aider openhands; do
+	put "$repo/hooks/shims/require-sandbox" "$shims/$agent" 755
+done
+line="export PATH=\"$shims:\$PATH\"  # agent-sandbox launch guards"
+if ! grep -qF "$line" "$HOME/.bashrc" 2>/dev/null; then
+	printf '\n%s\n' "$line" >>"$HOME/.bashrc"
+	echo "added launch-guard PATH entry to ~/.bashrc (open a new shell)"
+fi
+
+echo
+"$repo/bin/agent-sandbox" doctor

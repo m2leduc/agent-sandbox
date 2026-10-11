@@ -1,0 +1,91 @@
+"""Seccomp policy shared by both backends: one table, compiled two ways.
+
+* bwrap: libseccomp (python3-seccomp) compiles it to BPF for `bwrap --seccomp`. libseccomp
+  emits the architecture check and rejects x32 (bit 30) and i386 syscalls, the classic
+  hand-written-filter bypass.
+* gVisor: the same table as an OCI seccomp profile, enforced by the Sentry (`--oci-seccomp`).
+  runsc separately confines its own host syscalls with built-in seccomp filters.
+
+The list follows Flatpak's and Docker's default profiles, trimmed to what an unprivileged
+coding agent never needs: kernel surfaces with a long CVE history (io_uring, bpf,
+userfaultfd, perf, keyrings), namespace/mount creation (nested user namespaces are the
+usual first step of a kernel exploit), debugging other processes, and terminal injection.
+"""
+
+import errno
+
+EPERM, ENOSYS, EAFNOSUPPORT = errno.EPERM, errno.ENOSYS, errno.EAFNOSUPPORT
+
+DENY = [
+    # Namespace and mount manipulation.
+    "unshare", "setns", "mount", "umount2", "pivot_root", "chroot",
+    "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick", "mount_setattr",
+    # Kernel attack surface.
+    "bpf", "perf_event_open", "userfaultfd", "io_uring_setup", "io_uring_enter", "io_uring_register",
+    "keyctl", "add_key", "request_key",
+    # Debugging/inspecting other processes (breaks strace and gdb inside the sandbox).
+    "ptrace", "process_vm_readv", "process_vm_writev", "kcmp",
+    # Host administration.
+    "kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module", "reboot",
+    "swapon", "swapoff", "acct", "quotactl", "quotactl_fd", "syslog", "vhangup",
+    "iopl", "ioperm", "modify_ldt", "uselib", "lookup_dcookie",
+    "name_to_handle_at", "open_by_handle_at",
+]
+
+# clone3 passes flags in memory that seccomp cannot inspect; ENOSYS makes glibc fall back to
+# clone, whose flags are checked below.
+DENY_ENOSYS = ["clone3"]
+
+# Rules with argument conditions: (syscall, errno, [(arg_index, mask, value)]).
+# Each tuple is one rule; it matches when (arg & mask) == value. libseccomp and OCI both take
+# the mask first (OCI: "value" = mask, "valueTwo" = expected value).
+CLONE_NEW = {"NEWNS": 0x00020000, "NEWCGROUP": 0x02000000, "NEWUTS": 0x04000000, "NEWIPC": 0x08000000,
+             "NEWUSER": 0x10000000, "NEWPID": 0x20000000, "NEWNET": 0x40000000}
+U32 = 0xFFFFFFFF  # the kernel truncates ioctl requests and socket families to 32 bits
+CONDITIONAL = [("clone", EPERM, [(0, flag, flag)]) for flag in CLONE_NEW.values()]
+CONDITIONAL += [("ioctl", EPERM, [(1, U32, request)]) for request in (0x5412, 0x541C)]  # TIOCSTI, TIOCLINUX
+# socket(): only AF_UNIX (1), AF_INET (2), AF_INET6 (10), AF_NETLINK (16). This blocks AF_VSOCK
+# (WSL2's channel to Windows, not isolated by network namespaces), AF_PACKET, AF_ALG, etc.
+ALLOWED_FAMILIES = {1, 2, 10, 16}
+DENIED_FAMILIES = [f for f in range(0, 64) if f not in ALLOWED_FAMILIES]
+CONDITIONAL += [("socket", EAFNOSUPPORT, [(0, U32, family)]) for family in DENIED_FAMILIES]
+
+
+def compile_bpf(path: str) -> None:
+    """Writes a BPF program for `bwrap --seccomp FD`. Needs python3-seccomp."""
+    import seccomp
+
+    f = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
+    # Native architecture only: x32 and i386 syscalls get ENOSYS instead of evading the rules.
+    f.set_attr(seccomp.Attr.ACT_BADARCH, seccomp.ERRNO(ENOSYS))
+    for name in DENY:
+        _add(f, seccomp.ERRNO(EPERM), name)
+    for name in DENY_ENOSYS:
+        _add(f, seccomp.ERRNO(ENOSYS), name)
+    for name, err, conditions in CONDITIONAL:
+        _add(f, seccomp.ERRNO(err), name, *(seccomp.Arg(i, seccomp.MASKED_EQ, mask, value) for i, mask, value in conditions))
+    with open(path, "wb") as out:
+        f.export_bpf(out)
+
+
+def _add(f, action, name, *args) -> None:
+    try:
+        f.add_rule(action, name, *args)
+    except (ValueError, RuntimeError):
+        pass  # syscall does not exist on this architecture (e.g. iopl on arm64)
+
+
+def oci_profile(arch: str) -> dict:
+    """The same policy as an OCI `linux.seccomp` object for runsc --oci-seccomp.
+
+    gVisor ignores errnoRet and always returns EPERM. That would turn the clone3 ENOSYS rule
+    into "threads cannot start" (glibc only falls back to clone on ENOSYS), so clone3 is left
+    out here: namespaces inside gVisor are implemented by the Sentry, not the host kernel.
+    """
+    rules = [{"names": DENY, "action": "SCMP_ACT_ERRNO", "errnoRet": EPERM}]
+    for name, err, conditions in CONDITIONAL:
+        rules.append({
+            "names": [name], "action": "SCMP_ACT_ERRNO", "errnoRet": err,
+            "args": [{"index": i, "value": mask, "valueTwo": value, "op": "SCMP_CMP_MASKED_EQ"} for i, mask, value in conditions],
+        })
+    return {"defaultAction": "SCMP_ACT_ALLOW", "architectures": [{"x86_64": "SCMP_ARCH_X86_64", "aarch64": "SCMP_ARCH_AARCH64"}[arch]], "syscalls": rules}

@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "agent-sandbox-guard",
+            "timeout": 10,
+            "command": "test -n \"$AGENT_SANDBOX_SESSION\" && test \"$(cat /run/agent-sandbox/session/token 2>/dev/null)\" = \"$AGENT_SANDBOX_SESSION\" && exit 0; echo 'Blocked by agent-sandbox: OpenHands is NOT running inside the sandbox, so no tool may run. Do not retry or try other tools. Tell the user to quit and restart from the project directory with: agent-sandbox openhands' >&2; exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

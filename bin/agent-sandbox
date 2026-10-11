@@ -1,0 +1,399 @@
+#!/usr/bin/python3
+# System Python on purpose: it sees the distro's python3-seccomp and can't be swapped via PATH.
+"""agent-sandbox: run a coding agent (or a shell) in a bubblewrap+Landlock or gVisor sandbox
+whose only network route is a Squid allowlist proxy on the host.
+
+  agent-sandbox [--backend bwrap|gvisor] [--verbose] [--] [COMMAND [ARGS...]]
+  agent-sandbox doctor    report what this machine supports
+"""
+
+import fnmatch
+import re
+import socket
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LIBEXEC = ROOT / "libexec"
+sys.path.insert(0, str(LIBEXEC))
+import seccomp_policy  # noqa: E402
+from sandbox_init import PROXY_PORT, landlock_abi  # noqa: E402
+
+USER_CONFIG = Path(os.environ.get("AGENT_SANDBOX_CONFIG", "~/.config/agent-sandbox/config.toml")).expanduser()
+INSIDE_DIR = "/run/agent-sandbox"
+INSIDE_SESSION = f"{INSIDE_DIR}/session"
+INSIDE_LIB = f"{INSIDE_DIR}/lib"
+HOME = str(Path.home())
+SHELLS = {"bash", "sh", "zsh", "fish", "dash"}
+
+
+def die(message: str) -> None:
+    sys.exit(f"agent-sandbox: {message}")
+
+
+def inside_sandbox() -> bool:
+    expected = os.environ.get("AGENT_SANDBOX_SESSION")
+    try:
+        return bool(expected) and Path(INSIDE_SESSION, "token").read_text().strip() == expected
+    except OSError:
+        return False
+
+
+def load_config() -> dict:
+    path = USER_CONFIG if USER_CONFIG.exists() else ROOT / "config" / "config.toml"
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def existing(paths: list[str]) -> list[str]:
+    return [p for p in (os.path.expanduser(p) for p in paths) if os.path.exists(p)]
+
+
+def project_root() -> str:
+    try:
+        root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        root = os.getcwd()
+    root = os.path.realpath(root)
+    home = os.path.realpath(HOME)
+    if root == "/" or root == home or home.startswith(root + "/"):
+        die(f"refusing to expose {root} read-write; run from inside a project directory")
+    return root
+
+
+def sandbox_env(config: dict, token: str, backend: str) -> dict:
+    patterns = config.get("pass_env", [])
+    env = {k: v for k, v in os.environ.items() if any(fnmatch.fnmatchcase(k, p) for p in patterns)}
+    proxy = f"http://127.0.0.1:{PROXY_PORT}"
+    # On WSL, PATH contains /mnt/c/... Windows entries; those are not mounted inside.
+    path = [p for p in os.environ.get("PATH", "/usr/bin:/bin").split(":") if p and not p.startswith("/mnt/")]
+    env.update({
+        "HOME": HOME,
+        "PATH": ":".join(path),
+        "AGENT_SANDBOX_SESSION": token,
+        "AGENT_SANDBOX_BACKEND": backend,
+        "HTTPS_PROXY": proxy, "https_proxy": proxy,
+        "HTTP_PROXY": proxy, "http_proxy": proxy,
+        "ALL_PROXY": proxy, "all_proxy": proxy,
+        "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
+        "NODE_USE_ENV_PROXY": "1",      # Node >= 24 built-in fetch honours *_PROXY
+        "AMP_SKIP_UPDATE_CHECK": "1",   # the Amp binary is mounted read-only
+    })
+    env.setdefault("TERM", "xterm-256color")
+    return env
+
+
+# Destinations Squid refuses even for allowlisted names: anything that would reach the WSL VM,
+# the Windows host (NAT gateway, localhost forwarding), the LAN, or cloud metadata services.
+PRIVATE_RANGES = ("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 "
+                  "192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::/128 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8")
+
+
+def squid_config(session: Path, port: int, hosts: list[str], ports: list[int]) -> str:
+    exact = [h for h in hosts if not h.startswith("*.")] or ["agent-sandbox.invalid"]
+    subdomains = [re.escape(h[1:]) + "$" for h in hosts if h.startswith("*.")] or [r"\.agent-sandbox\.invalid$"]
+    (session / "allow-exact.txt").write_text("\n".join(exact) + "\n")
+    (session / "allow-subdomains.txt").write_text("\n".join(subdomains) + "\n")
+    return f"""
+http_port 127.0.0.1:{port}
+pid_filename {session}/squid.pid
+cache_log {session}/cache.log
+logformat agentsandbox %tl %Ss/%03>Hs %rm %ru
+access_log stdio:{session}/access.log agentsandbox
+coredump_dir {session}
+netdb_filename none
+cache deny all
+shutdown_lifetime 0 seconds
+httpd_suppress_version_string on
+
+acl CONNECT method CONNECT
+acl allowed_ports port {" ".join(map(str, ports))}
+acl allowed_exact dstdomain -n "{session}/allow-exact.txt"
+acl allowed_subdomains dstdom_regex -n -i "{session}/allow-subdomains.txt"
+acl private_dst dst {PRIVATE_RANGES}
+
+# Order matters: the name check comes first so non-allowlisted names are never resolved
+# (no DNS exfiltration through the proxy); dst then resolves allowlisted names only.
+http_access deny !CONNECT
+http_access deny !allowed_ports
+http_access deny !allowed_exact !allowed_subdomains
+http_access deny private_dst
+http_access allow localhost
+http_access deny all
+"""
+
+
+def start_proxy(session: Path, hosts: list[str], ports: list[int]) -> list[subprocess.Popen]:
+    """Squid (CONNECT allowlist) on a private loopback port, exposed to the sandbox only via a
+    Unix socket that socat forwards to it."""
+    squid = shutil.which("squid") or "/usr/sbin/squid"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    conf = session / "squid.conf"
+    conf.write_text(squid_config(session, port, hosts, ports))
+    log = open(session / "proxy.err", "w")
+    procs = [subprocess.Popen([squid, "-N", "-f", str(conf)], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)]
+    for _ in range(200):
+        if procs[0].poll() is not None:
+            break
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        procs[0].kill()
+    if procs[0].poll() is not None:
+        die(f"squid failed to start:\n{(session / 'proxy.err').read_text()}{_tail(session / 'cache.log')}")
+    sock = session / "pub" / "proxy.sock"
+    procs.append(subprocess.Popen(["socat", f"UNIX-LISTEN:{sock},fork,mode=600", f"TCP:127.0.0.1:{port}"],
+                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True))
+    for _ in range(100):
+        if sock.exists():
+            return procs
+        time.sleep(0.05)
+    die("socat failed to create the proxy socket")
+
+
+def _tail(path: Path) -> str:
+    try:
+        return "".join(path.read_text().splitlines(keepends=True)[-10:])
+    except OSError:
+        return ""
+
+
+def system_dirs() -> tuple[list[tuple[str, str]], list[str]]:
+    """Symlinks to recreate (merged /usr) and real directories to bind read-only."""
+    links, dirs = [], ["/usr", "/etc", "/sys"]
+    for name in ("/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"):
+        if os.path.islink(name):
+            links.append((os.readlink(name), name))
+        elif os.path.isdir(name):
+            dirs.append(name)
+    return links, dirs
+
+
+def bwrap_command(cmd, cwd, project, read_write, read_only, session: Path, seccomp_fd: int) -> list[str]:
+    links, dirs = system_dirs()
+    args = ["bwrap", "--die-with-parent", "--unshare-all", "--hostname", "agent-sandbox", "--seccomp", str(seccomp_fd)]
+    for d in dirs:
+        args += ["--ro-bind", d, d]
+    for target, name in links:
+        args += ["--symlink", target, name]
+    args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", HOME]
+    for p in read_write:
+        args += ["--bind", p, p]
+    args += ["--bind", project, project]
+    for p in read_only:
+        args += ["--ro-bind", p, p]
+    args += ["--ro-bind", str(session / "pub"), INSIDE_SESSION, "--ro-bind", str(LIBEXEC), INSIDE_LIB, "--chdir", cwd]
+    return args + ["--", "/usr/bin/python3", f"{INSIDE_LIB}/sandbox_init.py", *cmd]
+
+
+def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env: dict, platform: str) -> list[str]:
+    links, dirs = system_dirs()
+    bundle = session / "bundle"
+    rootfs = bundle / "rootfs"
+    rootfs.mkdir(parents=True)
+    for target, name in links:
+        os.symlink(target, rootfs / name.lstrip("/"))
+
+    def bind(src: str, dst: str, mode: str) -> dict:
+        # runsc creates missing mount points itself; only the bundle's rootfs must be writable.
+        return {"destination": dst, "type": "bind", "source": src, "options": ["rbind", mode]}
+
+    mounts = [
+        {"destination": "/proc", "type": "proc", "source": "proc"},
+        {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs"},
+        {"destination": HOME, "type": "tmpfs", "source": "tmpfs"},
+    ]
+    mounts += [bind(d, d, "ro") for d in dirs if d != "/sys"] + [{"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro"]}]
+    mounts += [bind(p, p, "rw") for p in read_write] + [bind(project, project, "rw")] + [bind(p, p, "ro") for p in read_only]
+    mounts += [bind(str(session / "pub"), INSIDE_SESSION, "ro"), bind(str(LIBEXEC), INSIDE_LIB, "ro")]
+    spec = {
+        "ociVersion": "1.0.0",
+        # Rootless runsc maps your host UID to root inside the sandbox; files keep your UID on the host.
+        "process": {
+            "terminal": sys.stdin.isatty(),
+            "user": {"uid": 0, "gid": 0},
+            "args": ["/usr/bin/python3", f"{INSIDE_LIB}/sandbox_init.py", *cmd],
+            "env": [f"{k}={v}" for k, v in env.items()],
+            "cwd": cwd,
+        },
+        "root": {"path": str(rootfs), "readonly": True},
+        "hostname": "agent-sandbox",
+        "mounts": mounts,
+        "linux": {
+            "namespaces": [{"type": t} for t in ("pid", "network", "ipc", "uts", "mount")],
+            "seccomp": seccomp_policy.oci_profile(os.uname().machine),
+        },
+    }
+    (bundle / "config.json").write_text(json.dumps(spec, indent=1))
+    return [
+        "runsc", "--rootless", "--network=none", "--host-uds=open", "--oci-seccomp", "--ignore-cgroups", f"--platform={platform}",
+        f"--root={session / 'runsc'}", "run", "--bundle", str(bundle), f"agent-sandbox-{session.name}",
+    ]
+
+
+def run(argv: list[str]) -> int:
+    backend, verbose = None, False
+    while argv and argv[0].startswith("-"):
+        opt = argv.pop(0)
+        if opt == "--":
+            break
+        if opt == "--backend" and argv:
+            backend = argv.pop(0)
+        elif opt.startswith("--backend="):
+            backend = opt.split("=", 1)[1]
+        elif opt in ("-v", "--verbose"):
+            verbose = True
+        else:
+            die(f"unknown option {opt}\n{__doc__}")
+    if inside_sandbox():
+        die("already inside a sandbox session")
+
+    config = load_config()
+    backend = backend or config.get("backend", "bwrap")
+    if backend not in ("bwrap", "gvisor"):
+        die(f"unknown backend {backend!r}")
+    for tool in ("bwrap" if backend == "bwrap" else "runsc", "socat"):
+        if not shutil.which(tool):
+            die(f"{tool} is not installed (see README)")
+    if not (shutil.which("squid") or os.path.exists("/usr/sbin/squid")):
+        die("squid is not installed (see README)")
+
+    cmd = argv or [os.environ.get("SHELL", "/bin/bash")]
+    agent = os.path.basename(cmd[0])
+    network = config.get("network", {})
+    hosts = network.get("allow", []) + network.get("agents", {}).get(agent, [])
+    if agent not in SHELLS and agent not in network.get("agents", {}):
+        print(f"agent-sandbox: no [network.agents] entry for {agent!r}; only [network].allow is reachable", file=sys.stderr)
+
+    project = project_root()
+    cwd = os.path.realpath(os.getcwd())
+    read_write = existing(config.get("read_write", []))
+    read_only = existing(config.get("read_only", []))
+
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    Path(runtime, "agent-sandbox").mkdir(mode=0o700, exist_ok=True)
+    session = Path(tempfile.mkdtemp(prefix="s-", dir=Path(runtime, "agent-sandbox")))
+    (session / "pub").mkdir()
+    token = secrets.token_hex(16)
+    (session / "pub" / "token").write_text(token + "\n")
+
+    env = sandbox_env(config, token, backend)
+    if verbose:
+        env["AGENT_SANDBOX_VERBOSE"] = "1"
+    pass_fds, proxy = (), []
+    try:
+        proxy = start_proxy(session, hosts, network.get("ports", [443]))
+        if backend == "bwrap":
+            try:
+                seccomp_policy.compile_bpf(str(session / "seccomp.bpf"))
+            except ImportError:
+                die("python3-seccomp is not installed: sudo apt install python3-seccomp")
+            pass_fds = (os.open(session / "seccomp.bpf", os.O_RDONLY),)
+            links, dirs = system_dirs()
+            env.update({
+                "AGENT_SANDBOX_LANDLOCK": "1",
+                "AGENT_SANDBOX_LANDLOCK_RO": os.pathsep.join(dirs + read_only + [INSIDE_DIR]),
+                "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join(["/tmp", "/dev", "/proc", HOME, project, *read_write]),
+                "AGENT_SANDBOX_LANDLOCK_PORTS": os.pathsep.join(str(p) for p in config.get("tcp_connect_ports", [])),
+            })
+            command = bwrap_command(cmd, cwd, project, read_write, read_only, session, pass_fds[0])
+        else:
+            command = gvisor_command(cmd, cwd, project, read_write, read_only, session, env, config.get("gvisor_platform", "systrap"))
+        if verbose:
+            print(f"agent-sandbox: backend={backend} project={project} hosts={hosts}", file=sys.stderr)
+        child = subprocess.Popen(command, env=env, pass_fds=pass_fds)
+        while True:
+            try:
+                code = child.wait()
+                return 128 - code if code < 0 else code
+            except KeyboardInterrupt:
+                continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
+    finally:
+        for proc in proxy:
+            proc.send_signal(signal.SIGTERM)
+        for proc in proxy:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        report_denials(session / "access.log")
+        shutil.rmtree(session, ignore_errors=True)
+
+
+def report_denials(log: Path) -> None:
+    try:
+        lines = log.read_text().splitlines()
+    except OSError:
+        return
+    # agentsandbox logformat: [time] STATUS METHOD URL; time is "[dd/Mon/yyyy:hh:mm:ss +zone]"
+    denied = sorted({f[-1] for f in (line.split() for line in lines) if len(f) >= 3 and f[-3].startswith("TCP_DENIED/")})
+    if denied:
+        print(f"agent-sandbox: blocked outbound connections to: {', '.join(denied)}\n"
+              f"  add hosts you trust to [network] in {USER_CONFIG}", file=sys.stderr)
+
+
+def doctor() -> int:
+    def row(name: str, ok: bool, detail: str) -> None:
+        print(f"{'ok ' if ok else 'NO '} {name:<22} {detail}")
+
+    release = os.uname().release
+    row("kernel", True, release + ("  (WSL2)" if "microsoft" in release.lower() else ""))
+    row("python", sys.version_info >= (3, 11), sys.version.split()[0])
+    abi = landlock_abi()
+    row("landlock", abi >= 2, f"ABI {abi}" + ("" if abi >= 4 else "  (no TCP port rules; needs Linux >= 6.7)") if abi else "unavailable")
+    bwrap = shutil.which("bwrap")
+    if bwrap:
+        probe = subprocess.run([bwrap, "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True, text=True)
+        row("bubblewrap", probe.returncode == 0, bwrap if probe.returncode == 0 else probe.stderr.strip())
+    else:
+        row("bubblewrap", False, "not installed: sudo apt install bubblewrap")
+    restrict = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+    if restrict.exists() and restrict.read_text().strip() == "1":
+        print("    note: AppArmor restricts unprivileged user namespaces; Ubuntu's bwrap profile allows bwrap")
+    try:
+        import seccomp
+        row("libseccomp (python)", True, seccomp.__file__)
+    except ImportError:
+        row("libseccomp (python)", False, "sudo apt install python3-seccomp")
+    squid = shutil.which("squid") or ("/usr/sbin/squid" if os.path.exists("/usr/sbin/squid") else None)
+    row("squid", bool(squid), subprocess.run([squid, "-v"], capture_output=True, text=True).stdout.splitlines()[0] if squid else "sudo apt install squid")
+    row("socat", bool(shutil.which("socat")), shutil.which("socat") or "sudo apt install socat")
+    runsc = shutil.which("runsc")
+    if runsc:
+        version = subprocess.run([runsc, "--version"], capture_output=True, text=True).stdout.splitlines()[0]
+        row("gvisor (runsc)", True, version)
+    else:
+        row("gvisor (runsc)", False, "not installed (optional; see README)")
+    interop = Path("/proc/sys/fs/binfmt_misc/WSLInterop")
+    if interop.exists():
+        enabled = interop.read_text().startswith("enabled")
+        print(f"    note: WSL interop is {'enabled' if enabled else 'disabled'}; the sandbox does not mount /run/WSL or /mnt/c")
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv[:1] == ["doctor"]:
+        return doctor()
+    if argv[:1] in (["-h"], ["--help"], ["help"]):
+        print(__doc__)
+        return 0
+    return run(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

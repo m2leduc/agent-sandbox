@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# End-to-end check of every isolation boundary on this machine. Run on the WSL2 host:
+#   tests/smoke.sh            # bwrap, plus gvisor if runsc is installed
+# Uses a throwaway project and config; needs internet access to example.com.
+set -uo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+sandbox="$repo/bin/agent-sandbox"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/project" && git -C "$work/project" init -q
+cat >"$work/config.toml" <<'EOF'
+read_write = []
+read_only = []
+pass_env = ["TERM"]
+[network]
+ports = [443]
+allow = ["example.com", "localtest.me"]   # localtest.me resolves to 127.0.0.1
+EOF
+# Seccomp probes. Each exits 0 only if the call fails with the errno the policy sets, so a
+# missing or broken filter fails the check. The project dir is visible in both backends.
+cat >"$work/project/.probe.py" <<'EOF'
+import ctypes, errno, socket, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def failed_with(ret, err): return ret == -1 and ctypes.get_errno() == err
+check = sys.argv[1]
+if check == "userns":
+    ok = failed_with(libc.unshare(0x10000000), errno.EPERM)
+elif check == "io_uring":
+    ok = failed_with(libc.syscall(425, 1, ctypes.create_string_buffer(120)), errno.EPERM)
+elif check == "ptrace":
+    ok = failed_with(libc.ptrace(0, 0, None, None), errno.EPERM)
+elif check == "x32":  # also passes on kernels built without x32 support (ENOSYS either way)
+    ok = failed_with(libc.syscall(0x40000000 | 39), errno.ENOSYS)
+elif check == "tiocsti":
+    ok = failed_with(libc.ioctl(0, ctypes.c_ulong(0x5412), ctypes.c_char_p(b"x")), errno.EPERM)
+elif check == "vsock":  # gVisor reports every seccomp denial as EPERM
+    try:
+        socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        ok = False
+    except OSError as e:
+        ok = e.errno in (errno.EAFNOSUPPORT, errno.EPERM)
+elif check == "threads":  # the filter must not break pthread_create (glibc tries clone3 first)
+    import threading
+    threading.Thread(target=lambda: None).start()
+    ok = True
+sys.exit(0 if ok else 1)
+EOF
+export AGENT_SANDBOX_CONFIG="$work/config.toml"
+cd "$work/project" || exit 1
+failures=0
+
+expect() { # expect NAME EXPECTED_EXIT COMMAND...
+	local name=$1 want=$2 got
+	shift 2
+	"$@" >"$work/out" 2>&1
+	got=$?
+	if [ "$got" = "$want" ]; then
+		echo "ok   $name"
+	else
+		echo "FAIL $name (exit $got, want $want)"
+		sed 's/^/     /' "$work/out" | head -5
+		failures=$((failures + 1))
+	fi
+}
+
+inside() { "$sandbox" --backend "$backend" -- sh -c "$1" </dev/null; }
+guard=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$repo/hooks/openhands/hooks.json")
+
+expect "guard blocks outside the sandbox" 2 sh -c "$guard"
+expect "launch shim refuses outside the sandbox" 126 sh -c "ln -s '$repo/hooks/shims/require-sandbox' '$work/aider' && '$work/aider'"
+
+backends=(bwrap)
+command -v runsc >/dev/null && backends+=(gvisor)
+for backend in "${backends[@]}"; do
+	echo "--- $backend"
+	expect "guard allows inside" 0 inside "$guard"
+	expect "project is writable" 0 inside "touch '$work/project/f'"
+	expect "/etc is read-only" 1 inside "touch /etc/agent-sandbox-test"
+	expect "real home is not visible" 1 inside "test -e '$HOME/.bashrc' || test -e '$HOME/.ssh'"
+	expect "Windows drives are not mounted" 1 inside "test -e /mnt/c || test -n \"\${WSL_INTEROP:-}\" || test -e /run/WSL"
+	expect "direct egress is impossible" 7 inside "curl -sS -m 5 --noproxy '*' https://1.1.1.1"
+	expect "allowlisted host works via proxy" 0 inside "curl -fsS -m 15 -o /dev/null https://example.com"
+	expect "other hosts are refused by proxy" 56 inside "curl -sS -m 15 -o /dev/null https://pypi.org"
+	expect "plain HTTP is refused" 22 inside "curl -fsS -m 15 -o /dev/null http://example.com"
+	expect "allowlisted name resolving to 127.0.0.1 is refused" 56 inside "curl -sS -m 15 -o /dev/null https://localtest.me"
+	expect "no DNS resolution inside" 2 inside "getent hosts example.com"
+	for probe in userns io_uring ptrace vsock x32; do
+		expect "seccomp: $probe denied" 0 inside "python3 .probe.py $probe"
+	done
+	expect "seccomp: threads still work" 0 inside "python3 .probe.py threads"
+	expect "seccomp: TIOCSTI denied (on a real tty)" 0 script -qec "$sandbox --backend $backend -- python3 .probe.py tiocsti" /dev/null
+	if [ "$backend" = bwrap ]; then
+		expect "Landlock blocks writes the mounts allow" 1 inside "touch /run/landlock-test"
+	fi
+done
+
+echo
+[ "$failures" = 0 ] && echo "all checks passed" || echo "$failures check(s) failed"
+exit "$failures"

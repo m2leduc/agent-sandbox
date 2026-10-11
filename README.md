@@ -1,0 +1,199 @@
+# agent-sandbox
+
+Runs coding agents (Amp, Aider, OpenHands) on stock Ubuntu under WSL2 inside a sandbox
+whose only network route is a domain allowlist. Each agent also gets a guard that refuses
+to work if you forget to start it through the sandbox.
+
+```
+agent-sandbox amp            # or: aider, openhands, or no argument for a sandboxed shell
+agent-sandbox --backend gvisor amp
+```
+
+```
+ host (WSL2 Ubuntu)                                 sandbox
+┌─────────────────────────────────┐    ┌──────────────────────────────────────────┐
+│ agent-sandbox (launcher)        │    │ bwrap namespaces + Landlock + seccomp    │
+│   │                             │    │   or gVisor (runsc, user-space kernel)   │
+│   ├─ squid (loopback, random    │    │                                          │
+│   │   port) ◀─ socat ◀──────────┼────┼── proxy.sock ◀─ socat 127.0.0.1:3128     │
+│   │   CONNECT allowlist, no     │    │                     ▲                    │
+│   │   private IPs               │    │                     │                    │
+│   │                             │    │      HTTPS_PROXY ── agent + its tools    │
+│   └─ session token ─────────────┼───▶│ /run/agent-sandbox/session/token         │
+└─────────────────────────────────┘    │ project rw · $HOME tmpfs · /usr,/etc ro  │
+                                       └──────────────────────────────────────────┘
+```
+
+## Landlock, bubblewrap and gVisor
+
+The three overlap less than it seems, and they don't all stack.
+
+| | bubblewrap | Landlock | gVisor |
+|---|---|---|---|
+| What it is | Unprivileged namespace and mount setup (what exists) | An LSM: access control on what exists | A user-space kernel that implements Linux syscalls itself |
+| Filesystem | Builds a new mount view: bind only what you list, read-only or read-write | Allow-lists path trees per access right (read, write, exec, rename, truncate, ioctl) | Its own VFS, backed by the bind mounts you configure |
+| Network | `--unshare-net` is all or nothing: loopback only | TCP `bind`/`connect` **by port number** since Linux 6.7 (ABI 4). No hostnames, no UDP | `--network=none` is loopback only. Its netstack is otherwise all or nothing |
+| Syscalls | Optional seccomp filter (`--seccomp`) | Not a syscall filter | Intercepts every syscall. The host kernel only sees the Sentry's small, seccomp-confined set. Can also enforce an OCI seccomp profile on the app (`--oci-seccomp`) |
+| Cost | Near zero | Near zero | Slower file I/O and process startup. Some syscalls are unsupported |
+
+Notes on your assumptions:
+
+- **Landlock is not network-blind.** On recent kernels it restricts TCP ports, but it
+  can never express "only ampcode.com". bubblewrap can't either. A domain allowlist needs
+  a proxy. Here, no backend gives the sandbox any network route except a Unix socket
+  that socat forwards to a per-session Squid on the host, which accepts only
+  `CONNECT host:443` for allowlisted hosts (see [Egress proxy](#egress-proxy)). Landlock additionally limits loopback `connect()` to the proxy port when the
+  kernel supports it. WSL 6.6.x kernels have Landlock ABI 3 (no network rules), and the
+  6.18 line has ABI 6 or later (TCP rules and IPC scoping). Run `agent-sandbox doctor` to see what yours has.
+- **gVisor is not a per-syscall block list.** It replaces the kernel the agent talks to.
+  Blocking specific dangerous calls is seccomp's job, so both backends also apply the
+  [seccomp policy](#seccomp) below.
+- **They can't all be stacked.** Landlock forbids `mount`/`pivot_root`, so it has to be
+  applied *after* bubblewrap builds the sandbox (that's what `sandbox_init.py` does).
+  gVisor does not implement Landlock (it returns `ENOSYS`), and runsc can't start under
+  Landlock. So there are two backends:
+  - **`bwrap` (default):** bubblewrap namespaces + seccomp + Landlock as an independent
+    second check of the same filesystem policy (it also catches a mistaken bind mount).
+  - **`gvisor`:** rootless runsc with an OCI spec that has the same mounts, the same
+    seccomp policy (`--oci-seccomp`), and `--network=none --host-uds=open` (only to reach
+    the proxy socket). Choose it when you want host-kernel attack surface reduction more
+    than speed.
+
+## Seccomp
+
+One policy in [`libexec/seccomp_policy.py`](libexec/seccomp_policy.py), compiled two ways:
+
+- **bwrap:** libseccomp (`python3-seccomp`) compiles it to BPF for `bwrap --seccomp`.
+  libseccomp emits the architecture check and sends x32 (bit 30) and i386 syscalls to
+  ENOSYS. A hand-written filter that only checks x86_64 syscall numbers misses those, and
+  CoSAI reports that frontier models found exactly this bypass on their own.
+- **gVisor:** the same rules as an OCI profile, enforced inside the Sentry. runsc also
+  confines its own host syscalls with built-in seccomp filters.
+
+Denied: nested namespaces and mounts (`unshare`, `setns`, `clone` with `CLONE_NEW*`,
+`mount`, the new mount API), kernel surfaces with a long CVE history (`io_uring_*`, `bpf`,
+`userfaultfd`, `perf_event_open`, keyrings), process inspection (`ptrace`,
+`process_vm_*`), host administration (modules, kexec, reboot, swap), the
+`TIOCSTI`/`TIOCLINUX` terminal injection ioctls, and every socket family except
+`AF_UNIX`, `AF_INET`, `AF_INET6` and `AF_NETLINK`. That last rule blocks `AF_VSOCK`, the
+channel WSL2 uses to reach Windows, which network namespaces don't isolate. `strace` and
+`gdb` don't work inside.
+
+## Egress proxy
+
+The proxy is stock software, not custom code:
+
+- **Squid**, packaged and security-patched by Ubuntu, runs per session as your user on a
+  random loopback port. Its config is a CONNECT-only allowlist:
+  1. Deny anything that isn't `CONNECT`, and any port not listed.
+  2. Deny names not on the allowlist. This check runs before any DNS lookup, so the proxy
+     can't be used for DNS exfiltration.
+  3. Deny names that resolve to loopback, private, link-local or metadata addresses (the
+     WSL VM, the Windows host, the LAN).
+- **socat** carries bytes on both sides of the Unix socket (the same bridging Anthropic's
+  sandbox-runtime uses).
+
+No standards body prescribes a specific proxy. [CoSAI](https://www.coalitionforsecureai.org/)
+(Coalition for Secure AI, under OASIS Open) describes the required properties in its
+[agent sandboxing guidance](https://github.com/cosai-oasis/ws4-secure-design-agentic-systems/blob/main/blogs/sandbox-now.md):
+OS-enforced isolation, allowlist egress that treats every permitted channel (including
+the model API) as a possible exfiltration path, credentials injected by a proxy rather
+than handed to the agent, loud logging of denials, and verifying the controls before each
+run. For agents on a developer machine it names [nono](https://github.com/always-further/nono)
+and [NVIDIA OpenShell](https://github.com/NVIDIA/OpenShell) as the practical baseline. Both
+support WSL2 and add credential injection, which this project does not do. Consider them
+if you'd rather adopt than maintain.
+
+## Install (Ubuntu 24.04 on WSL2)
+
+```sh
+sudo apt install bubblewrap python3 python3-seccomp squid socat git curl
+sudo systemctl disable --now squid   # agent-sandbox starts its own Squid per session
+# optional, for --backend gvisor (official apt repo):
+curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list
+sudo apt update && sudo apt install runsc
+
+./install.sh          # re-runnable; never overwrites files you edited (writes *.new)
+tests/smoke.sh        # verifies every boundary on this machine
+```
+
+The launcher runs on the system `/usr/bin/python3` (3.11+, for `tomllib`) so it sees
+`python3-seccomp`. Keep projects on the Linux filesystem (`~/src/...`),
+not `/mnt/c`.
+
+## Guards: blocking tool calls when you forgot the sandbox
+
+Each launch writes a random token to `/run/agent-sandbox/session/token` inside the sandbox
+and exports it as `AGENT_SANDBOX_SESSION`. A guard allows a call only if the two match.
+Outside the sandbox the file can't exist, because creating `/run/...` needs root.
+
+| Agent | Mechanism | Installed to |
+|---|---|---|
+| Amp | System plugin, `tool.call` → `reject-and-continue` | `~/.config/amp/plugins/agent-sandbox-guard.ts` |
+| OpenHands | User `PreToolUse` hook, exit 2 blocks with a reason shown to the model | `~/.openhands/hooks.json` |
+| Aider | No hook API exists, so a launch shim refuses to start outside the sandbox | `~/.local/share/agent-sandbox/shims/aider` (first on `PATH`) |
+| OpenHands | The same launch shim, as a backstop (see gaps) | `~/.local/share/agent-sandbox/shims/openhands` |
+
+Amp loads `~/.config/amp/plugins/` and `~/.config/amp/AGENTS.md` only on the machine where
+they live. Orbs don't see them. Do **not** import the guard into your *personal* plugins:
+those load everywhere, including orbs, where it would block every tool call.
+
+## Guidance file (sample AGENTS.md)
+
+[`templates/sandbox-guidance.md`](templates/sandbox-guidance.md) tells agents what the
+sandbox allows, to stop when the guard blocks them, and to report blocked hosts instead
+of working around the proxy. It isn't named `AGENTS.md` in this repo so that agents
+working *on* this repo don't load it. `install.sh` places it at:
+
+- Amp: `~/.config/amp/AGENTS.md`
+- OpenHands: `~/.openhands/skills/agent-sandbox.md` (a user skill with no trigger is always active)
+- Aider: `read: [~/.config/agent-sandbox/AGENTS.md]` in `~/.aider.conf.yml`
+
+## Configuration
+
+`~/.config/agent-sandbox/config.toml` holds the backend, read-only and read-write paths,
+environment pass-through, and the allowlist (global and per agent). When the sandbox
+exits, it prints the hosts it blocked so you can add the ones you trust. Inside:
+
+- Only the git root of the current directory is writable. `$HOME` is an empty tmpfs plus
+  the listed paths. Read-only entries are mounted last and win, which keeps the guards,
+  `config.toml`, and agent binaries immutable from inside.
+- Environment variables are an allowlist. `GITHUB_TOKEN`, `AWS_*`, SSH agent sockets, and
+  WSL interop (`/run/WSL`, `/mnt/c`, Windows `PATH` entries) are not passed through.
+- Amp self-update is disabled (`AMP_SKIP_UPDATE_CHECK=1`) because its binary is mounted
+  read-only. Update it outside the sandbox.
+
+## Known gaps
+
+- **The guards catch forgetting, not a hostile repo.** Amp gives a project's
+  `.amp/plugins/agent-sandbox-guard.ts` precedence over the system plugin of the same
+  name. A project's `.openhands/hooks.json` *replaces* the user-level one. A repository
+  can therefore disable the in-agent guard; the OpenHands launch shim still applies.
+  Review new repos' `.amp/` and `.openhands/` directories.
+- `~/.config/amp/settings.json(c)` is pinned read-only only if it exists when the sandbox
+  starts.
+- Allowlisted hosts are still exfiltration channels (for example `raw.githubusercontent.com`).
+  The agent can also read the credentials it needs to run.
+- Squid checks the `CONNECT` hostname, not the TLS SNI or the HTTP `Host` header inside
+  the tunnel. On a shared CDN, domain fronting through an allowlisted name is possible.
+  Squid's `ssl_bump peek`/`splice` (Ubuntu's `squid-openssl`) can enforce matching SNI.
+- Only HTTPS via `CONNECT` passes. Plain HTTP, SSH (`git@`), and other ports fail by
+  design.
+- gVisor reports every seccomp denial as EPERM (it ignores `errnoRet`), so `clone3` is
+  not filtered there. A `clone3` deny would break thread creation, because glibc only
+  falls back to `clone` on ENOSYS.
+- Under gVisor you are `root` inside (rootless runsc maps your UID to 0). File I/O is
+  slower, and the sandbox has no `/dev/tty` name (`tty` prints "not a tty", but raw-mode
+  terminal input and window size work).
+- Landlock ABI 1 kernels (WSL 5.15) can't allow cross-directory renames, so Landlock is
+  skipped there with a warning. bubblewrap still applies.
+
+Tested in an Amp orb (Debian 12, kernel 6.1, Landlock ABI 2, bubblewrap 0.8, Squid 5.7,
+libseccomp 2.5.4, runsc release-20261005.0): every check in `tests/smoke.sh` passed, and
+removing the seccomp filters makes the seccomp probes fail. This kernel has no x32
+support, so the x32 probe can't fail here; the compiled BPF does contain libseccomp's
+x32 guard. Real Amp CLI calls worked
+through the proxy on both backends, and the OpenHands SDK's real `HookManager` blocked
+outside and allowed inside. It has not been run on WSL2 itself. Run `tests/smoke.sh`
+there first.

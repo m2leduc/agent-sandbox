@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""First process inside the sandbox (both backends).
+
+1. Applies a Landlock ruleset when AGENT_SANDBOX_LANDLOCK=1 (bwrap backend; gVisor's
+   kernel does not implement Landlock).
+2. Starts socat 127.0.0.1:3128 -> /run/agent-sandbox/session/proxy.sock so
+   HTTP(S)_PROXY-aware tools reach the host's Squid allowlist proxy. The sandbox has no
+   other network route.
+3. Execs the requested command (or supervises it when running as PID 1 under gVisor,
+   because PID 1 ignores Ctrl-C by default).
+"""
+
+import ctypes
+import os
+import shutil
+import signal
+import socket
+import stat
+import sys
+import time
+
+SESSION_DIR = "/run/agent-sandbox/session"
+PROXY_SOCKET = f"{SESSION_DIR}/proxy.sock"
+PROXY_PORT = 3128
+
+# include/uapi/linux/landlock.h. The syscall numbers are the same on x86_64 and arm64.
+SYS_CREATE_RULESET, SYS_ADD_RULE, SYS_RESTRICT_SELF = 444, 445, 446
+CREATE_RULESET_VERSION = 1
+RULE_PATH_BENEATH, RULE_NET_PORT = 1, 2
+FS_EXECUTE, FS_WRITE_FILE, FS_READ_FILE, FS_READ_DIR = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+FS_MAKE_CHAR, FS_MAKE_BLOCK = 1 << 6, 1 << 11
+FS_TRUNCATE, FS_IOCTL_DEV = 1 << 14, 1 << 15
+NET_CONNECT_TCP = 1 << 1
+SCOPE_ABSTRACT_UNIX_SOCKET, SCOPE_SIGNAL = 1 << 0, 1 << 1
+PR_SET_NO_NEW_PRIVS = 38
+
+READ_EXEC = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR
+FILE_RIGHTS = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV
+
+
+class RulesetAttr(ctypes.Structure):
+    _fields_ = [("fs", ctypes.c_uint64), ("net", ctypes.c_uint64), ("scoped", ctypes.c_uint64)]
+
+
+class PathBeneathAttr(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+
+
+class NetPortAttr(ctypes.Structure):
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
+
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def _check(ret: int, what: str) -> int:
+    if ret < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"{what}: {os.strerror(err)}")
+    return ret
+
+
+def landlock_abi() -> int:
+    """Landlock ABI version supported by the running kernel, or 0 if unavailable."""
+    ret = libc.syscall(SYS_CREATE_RULESET, None, ctypes.c_size_t(0), ctypes.c_uint32(CREATE_RULESET_VERSION))
+    return max(ret, 0)
+
+
+def apply_landlock(read_only: list[str], read_write: list[str], tcp_ports: list[int]) -> str:
+    """Restricts this process and its descendants. Returns a one-line summary."""
+    abi = landlock_abi()
+    if abi < 2:
+        # ABI 1 always denies renaming/linking across directories (git, npm and pip do that).
+        raise OSError(f"Landlock ABI {abi} is unusable (need >= 2, i.e. Linux >= 5.19)")
+
+    handled_fs = (1 << {2: 14, 3: 15, 4: 15}.get(abi, 16)) - 1
+    attr = RulesetAttr(fs=handled_fs)
+    size = 8
+    if abi >= 4:  # TCP connect restrictions (Linux 6.7+)
+        attr.net, size = NET_CONNECT_TCP, 16
+    if abi >= 6:  # IPC scoping (Linux 6.12+)
+        attr.scoped, size = SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL, 24
+    ruleset = _check(libc.syscall(SYS_CREATE_RULESET, ctypes.byref(attr), ctypes.c_size_t(size), ctypes.c_uint32(0)), "landlock_create_ruleset")
+
+    read_write_rights = handled_fs & ~(FS_MAKE_CHAR | FS_MAKE_BLOCK)
+    for paths, rights in ((read_only, READ_EXEC), (read_write, read_write_rights)):
+        for path in paths:
+            try:
+                fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            except FileNotFoundError:
+                continue
+            try:
+                allowed = rights if stat.S_ISDIR(os.fstat(fd).st_mode) else rights & FILE_RIGHTS
+                rule = PathBeneathAttr(allowed_access=allowed & handled_fs, parent_fd=fd)
+                _check(libc.syscall(SYS_ADD_RULE, ruleset, RULE_PATH_BENEATH, ctypes.byref(rule), 0), f"landlock_add_rule({path})")
+            finally:
+                os.close(fd)
+
+    if abi >= 4:
+        for port in {PROXY_PORT, *tcp_ports}:
+            rule = NetPortAttr(allowed_access=NET_CONNECT_TCP, port=port)
+            _check(libc.syscall(SYS_ADD_RULE, ruleset, RULE_NET_PORT, ctypes.byref(rule), 0), f"landlock_add_rule(port {port})")
+
+    _check(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "prctl(NO_NEW_PRIVS)")
+    _check(libc.syscall(SYS_RESTRICT_SELF, ruleset, 0), "landlock_restrict_self")
+    os.close(ruleset)
+    net = "TCP connect limited to ports " + ",".join(map(str, sorted({PROXY_PORT, *tcp_ports}))) if abi >= 4 else "no TCP rules (ABI < 4)"
+    return f"Landlock ABI {abi} enforced; {net}; IPC scoping {'on' if abi >= 6 else 'off (ABI < 6)'}"
+
+
+def start_bridge() -> None:
+    """socat 127.0.0.1:3128 -> proxy.sock (the host's Squid). Double-forked so it is reparented
+    to the sandbox's init instead of becoming a stray child of the agent."""
+    if os.fork() == 0:
+        if os.fork() == 0:
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1):
+                os.dup2(devnull, fd)
+            os.execvp("socat", ["socat", f"TCP-LISTEN:{PROXY_PORT},bind=127.0.0.1,reuseaddr,fork", f"UNIX-CONNECT:{PROXY_SOCKET}"])
+        os._exit(0)
+    os.wait()
+    for _ in range(200):  # don't exec the agent before the bridge accepts connections
+        try:
+            socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=0.1).close()
+            return
+        except OSError:
+            time.sleep(0.01)
+    sys.exit("agent-sandbox: proxy bridge (socat) did not start")
+
+
+def run_as_pid1(argv: list[str]) -> None:
+    """Under gVisor the command would be PID 1 and ignore Ctrl-C; keep a tiny reaper instead."""
+    child = os.fork()
+    if child == 0:
+        os.execvp(argv[0], argv)
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
+        signal.signal(sig, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, lambda *_: os.kill(child, signal.SIGTERM))
+    while True:
+        pid, status = os.wait()
+        if pid == child:
+            sys.exit(os.waitstatus_to_exitcode(status) % 256)
+
+
+def main() -> None:
+    argv = sys.argv[1:] or [os.environ.get("SHELL", "/bin/bash")]
+    split = lambda name: [p for p in os.environ.pop(name, "").split(os.pathsep) if p]
+    read_only, read_write = split("AGENT_SANDBOX_LANDLOCK_RO"), split("AGENT_SANDBOX_LANDLOCK_RW")
+    ports = [int(p) for p in split("AGENT_SANDBOX_LANDLOCK_PORTS")]
+
+    if os.environ.pop("AGENT_SANDBOX_LANDLOCK", "") == "1":
+        try:
+            summary = apply_landlock(read_only, read_write, ports)
+        except OSError as e:
+            summary = f"WARNING: Landlock not applied ({e}); bubblewrap isolation still applies"
+        os.environ["AGENT_SANDBOX_LANDLOCK_STATUS"] = summary
+        if os.environ.get("AGENT_SANDBOX_VERBOSE") == "1" or summary.startswith("WARNING"):
+            print(f"agent-sandbox: {summary}", file=sys.stderr)
+
+    if not shutil.which(argv[0]):
+        sys.exit(f"agent-sandbox: command not found inside the sandbox: {argv[0]} (is its directory listed in read_only?)")
+    start_bridge()
+    if os.getpid() == 1:
+        run_as_pid1(argv)
+    os.execvp(argv[0], argv)
+
+
+if __name__ == "__main__":
+    main()

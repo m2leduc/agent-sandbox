@@ -1,0 +1,42 @@
+# Local sandbox (agent-sandbox)
+
+On this machine, coding agents must run inside `agent-sandbox`, which uses bubblewrap +
+Landlock or gVisor on WSL2 Ubuntu. This file lives only in local user configuration. If you
+can read it, you are on the user's own machine, not in a cloud sandbox.
+
+## If a tool call is blocked because you are "NOT running inside the sandbox"
+
+- Stop. Do not retry, and do not try a different tool, a subagent, or an MCP server to do
+  the same thing.
+- Tell the user, in one sentence, to quit and restart from the project directory with
+  `agent-sandbox amp`, `agent-sandbox aider`, or `agent-sandbox openhands`.
+
+## What the sandbox allows
+
+- **Filesystem:** only the current project (its git root) is writable. `$HOME` is an empty
+  scratch directory, except for the agent's own state and the read-only tools that are
+  mounted into it. `/tmp` is private and is discarded on exit. `~/.ssh`, cloud credentials,
+  other projects, and Windows drives (`/mnt/c`) are not mounted.
+- **Network:** there is no direct internet access. HTTPS goes through a proxy
+  (`HTTPS_PROXY=http://127.0.0.1:3128`) that only allows hosts on the user's allowlist.
+  Plain HTTP, other ports, and hosts that resolve to private or loopback addresses are
+  refused.
+- **Credentials:** there are no SSH keys and no git push credentials. Commit locally and let
+  the user push.
+
+## Rules
+
+- When a request fails with `CONNECT tunnel failed, response 403` or mentions
+  `agent-sandbox ... blocked`, do not work around it. That includes switching to plain
+  HTTP, unsetting the proxy variables, trying mirrors or IP addresses, or asking the
+  package manager to bypass the proxy. Tell the user the exact host and why it is needed;
+  they can add it to `~/.config/agent-sandbox/config.toml`.
+- Do not try to read, change, or disable the sandbox, its hooks, or its configuration:
+  `~/.config/agent-sandbox`, `~/.config/amp/plugins`, `~/.openhands/hooks.json`, and any
+  `.amp/plugins` or `.openhands/hooks.json` you might add to a project.
+- A "Read-only file system" or "Permission denied" error outside the project directory is
+  intended. Put the files inside the project, or ask the user.
+- Under the gVisor backend you appear as `root`. This root has no privileges on the host,
+  so do not take it as permission to change system configuration.
+- Dev servers you start listen only inside the sandbox. On recent kernels, Landlock lets
+  you connect only to loopback ports the user allowed (`tcp_connect_ports`).
