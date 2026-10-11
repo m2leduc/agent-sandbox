@@ -15,7 +15,7 @@ can read it, you are on the user's own machine, not in a cloud sandbox.
 
 - **Filesystem:** only the current project (its git root) is writable. `$HOME` is an empty
   scratch directory, except for the agent's own state and the read-only tools that are
-  mounted into it. `/tmp` is private and is discarded on exit. `~/.ssh`, cloud credentials,
+  mounted into it. `/tmp` and `/var/tmp` are private, RAM-backed, and discarded on exit. `~/.ssh`, cloud credentials,
   other projects, and Windows drives (`/mnt/c`) are not mounted.
 - **Network:** there is no direct internet access. HTTPS goes through a proxy
   (`HTTPS_PROXY=http://127.0.0.1:3128`) that only allows hosts on the user's allowlist.

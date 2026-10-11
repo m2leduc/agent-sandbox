@@ -34,6 +34,9 @@ INSIDE_SESSION = f"{INSIDE_DIR}/session"
 INSIDE_LIB = f"{INSIDE_DIR}/lib"
 HOME = str(Path.home())
 SHELLS = {"bash", "sh", "zsh", "fish", "dash"}
+# Per-session tmpfs in both backends (RAM-backed, like systemd's PrivateTmp but discarded on exit).
+# TMPDIR is not passed through, so tools use these instead of a host temp directory.
+PRIVATE_TMP = ("/tmp", "/var/tmp")
 
 
 def die(message: str) -> None:
@@ -190,7 +193,9 @@ def bwrap_command(cmd, cwd, project, read_write, read_only, session: Path, secco
         args += ["--ro-bind", d, d]
     for target, name in links:
         args += ["--symlink", target, name]
-    args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", HOME]
+    args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", HOME]
+    for tmp in PRIVATE_TMP:  # fresh, empty, discarded on exit; the host's are never visible
+        args += ["--perms", "1777", "--tmpfs", tmp]
     for p in read_write:
         args += ["--bind", p, p]
     args += ["--bind", project, project]
@@ -214,7 +219,7 @@ def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env:
 
     mounts = [
         {"destination": "/proc", "type": "proc", "source": "proc"},
-        {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs"},
+        *({"destination": tmp, "type": "tmpfs", "source": "tmpfs", "options": ["mode=1777"]} for tmp in PRIVATE_TMP),
         {"destination": HOME, "type": "tmpfs", "source": "tmpfs"},
     ]
     mounts += [bind(d, d, "ro") for d in dirs if d != "/sys"] + [{"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro"]}]
@@ -307,7 +312,7 @@ def run(argv: list[str]) -> int:
             env.update({
                 "AGENT_SANDBOX_LANDLOCK": "1",
                 "AGENT_SANDBOX_LANDLOCK_RO": os.pathsep.join(dirs + read_only + [INSIDE_DIR]),
-                "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join(["/tmp", "/dev", "/proc", HOME, project, *read_write]),
+                "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join([*PRIVATE_TMP, "/dev", "/proc", HOME, project, *read_write]),
                 "AGENT_SANDBOX_LANDLOCK_PORTS": os.pathsep.join(str(p) for p in config.get("tcp_connect_ports", [])),
             })
             command = bwrap_command(cmd, cwd, project, read_write, read_only, session, pass_fds[0])

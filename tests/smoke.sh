@@ -7,7 +7,9 @@ set -uo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 sandbox="$repo/bin/agent-sandbox"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+marker="agent-sandbox-smoke-$$"
+trap 'rm -rf "$work" /tmp/$marker.* /var/tmp/$marker.*' EXIT
+touch "/tmp/$marker.host" "/var/tmp/$marker.host"
 mkdir "$work/project" && git -C "$work/project" init -q
 cat >"$work/config.toml" <<'EOF'
 read_write = []
@@ -78,6 +80,10 @@ for backend in "${backends[@]}"; do
 	expect "project is writable" 0 inside "touch '$work/project/f'"
 	expect "/etc is read-only" 1 inside "touch /etc/agent-sandbox-test"
 	expect "real home is not visible" 1 inside "test -e '$HOME/.bashrc' || test -e '$HOME/.ssh'"
+	expect "host /tmp and /var/tmp are not visible" 1 inside "test -e /tmp/$marker.host || test -e /var/tmp/$marker.host"
+	expect "private /tmp and /var/tmp are writable (1777)" 0 inside "touch /tmp/$marker.in /var/tmp/$marker.in && [ \$(stat -c %a /tmp) = 1777 ] && [ \$(stat -c %a /var/tmp) = 1777 ]"
+	expect "sandbox temp files don't reach the host" 1 test -e "/tmp/$marker.in" -o -e "/var/tmp/$marker.in"
+	expect "sandbox temp files don't reach the next session" 1 inside "test -e /tmp/$marker.in || test -e /var/tmp/$marker.in"
 	expect "Windows drives are not mounted" 1 inside "test -e /mnt/c || test -n \"\${WSL_INTEROP:-}\" || test -e /run/WSL"
 	expect "direct egress is impossible" 7 inside "curl -sS -m 5 --noproxy '*' https://1.1.1.1"
 	expect "allowlisted host works via proxy" 0 inside "curl -fsS -m 15 -o /dev/null https://example.com"

@@ -99,10 +99,16 @@ No standards body prescribes a specific proxy. [CoSAI](https://www.coalitionfors
 OS-enforced isolation, allowlist egress that treats every permitted channel (including
 the model API) as a possible exfiltration path, credentials injected by a proxy rather
 than handed to the agent, loud logging of denials, and verifying the controls before each
-run. For agents on a developer machine it names [nono](https://github.com/always-further/nono)
+run. For agents on a developer machine it names [nono](https://github.com/nolabs-ai/nono)
 and [NVIDIA OpenShell](https://github.com/NVIDIA/OpenShell) as the practical baseline. Both
-support WSL2 and add credential injection, which this project does not do. Consider them
-if you'd rather adopt than maintain.
+add credential injection and L7 (method/path) rules, which this project does not do. On
+stock WSL2, though, neither is a drop-in replacement:
+
+- nono refuses proxy-filtered networking by default. WSL's 6.6 kernel lacks Landlock TCP
+  rules, and WSL's init already holds the seccomp user-notify slot nono would fall back on.
+- OpenShell's WSL2 support is experimental and requires Docker Desktop.
+
+nono can still run *inside* this sandbox as an extra layer.
 
 ## Install (Ubuntu 24.04 on WSL2)
 
@@ -157,7 +163,9 @@ environment pass-through, and the allowlist (global and per agent). When the san
 exits, it prints the hosts it blocked so you can add the ones you trust. Inside:
 
 - Only the git root of the current directory is writable. `$HOME` is an empty tmpfs plus
-  the listed paths. Read-only entries are mounted last and win, which keeps the guards,
+  the listed paths. `/tmp` and `/var/tmp` are fresh per-session tmpfs mounts (mode 1777,
+  RAM-backed). The host's temp files are invisible, and the sandbox's are discarded on
+  exit. `TMPDIR` is not passed through. Read-only entries are mounted last and win, which keeps the guards,
   `config.toml`, and agent binaries immutable from inside.
 - Environment variables are an allowlist. `GITHUB_TOKEN`, `AWS_*`, SSH agent sockets, and
   WSL interop (`/run/WSL`, `/mnt/c`, Windows `PATH` entries) are not passed through.
