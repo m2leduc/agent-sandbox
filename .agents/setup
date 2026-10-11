@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Orb setup: everything tests/smoke.sh needs (bubblewrap, libseccomp bindings, Squid, socat,
+# gVisor). Idempotent; a warm orb skips apt entirely.
+set -euo pipefail
+
+packages=(bubblewrap python3-seccomp squid socat curl git util-linux)
+missing=()
+for p in "${packages[@]}" runsc; do
+	dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || missing+=("$p")
+done
+
+if [ ${#missing[@]} -gt 0 ]; then
+	echo "setup: installing ${missing[*]}"
+	if [ ! -f /etc/apt/sources.list.d/gvisor.list ]; then
+		curl -fsSL https://gvisor.dev/archive.key | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+		echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" |
+			sudo tee /etc/apt/sources.list.d/gvisor.list >/dev/null
+	fi
+	time sudo apt-get update -qq
+	time sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null
+fi
+
+# agent-sandbox starts its own Squid per session; the distro service is not needed.
+sudo service squid stop >/dev/null 2>&1 || true
+
+echo "setup: done"
