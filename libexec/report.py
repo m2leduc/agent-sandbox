@@ -13,9 +13,12 @@ import subprocess
 import time
 from pathlib import Path
 
-from sandbox_init import SYSTEM_PATH
+if os.name == "nt":  # sandbox_init is Linux-only
+    GIT = shutil.which("git", path=os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git", "cmd")) or "git"
+else:
+    from sandbox_init import SYSTEM_PATH
 
-GIT = shutil.which("git", path=SYSTEM_PATH) or "/usr/bin/git"  # never a git found on PATH
+    GIT = shutil.which("git", path=SYSTEM_PATH) or "/usr/bin/git"  # never a git found on PATH
 
 REPORTS = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "agent-sandbox" / "reports"
 
@@ -123,11 +126,12 @@ def network_activity(access_log: Path, allow: list[str], ports: list[int]) -> di
 # ---------------------------------------------------------------- assembling and rendering
 
 def build(*, agent, command, backend, platform, project, started, exit_code, isolation, allow, ports,
-          config_path, access_log: Path, git_start, notes) -> dict:
+          config_path, access_log: Path | None, git_start, notes) -> dict:
+    """access_log is None when no proxy saw the traffic (Windows pinned network mode)."""
     ended = time.time()
-    net = network_activity(access_log, allow, ports)
+    net = network_activity(access_log, allow, ports) if access_log else None
     suggestions = []
-    missing = sorted({d["host"] for d in net["denied"] if d["reason"] == "not in allowlist" and d["host"]})
+    missing = sorted({d["host"] for d in net["denied"] if d["reason"] == "not in allowlist" and d["host"]}) if net else []
     if missing:
         listed = ", ".join(f'"{h}"' for h in missing)
         suggestions.append(f"if these are expected, add {listed} to [network.agents].{agent} in {config_path}")
@@ -158,12 +162,16 @@ def _duration(s: int) -> str:
 def summary(r: dict, path: Path | None) -> list[str]:
     net, iso = r["network"], r["isolation"]
     where = r["backend"] + (f"/{r['platform']}" if r["platform"] else "")
-    out = [f"agent-sandbox: {r['agent']} exited with code {r['exit_code']} after {_duration(r['duration_s'])} ({where}; {iso['landlock']})"]
-    up = sum(h["bytes_up"] for h in net["hosts"])
-    down = sum(h["bytes_down"] for h in net["hosts"])
-    conns = sum(h["connections"] for h in net["hosts"])
-    out.append(f"  network: {_n(len(net['hosts']), 'host')}, {_n(conns, 'connection')}, {_size(up)} up / {_size(down)} down")
-    if net["denied"]:
+    headline = next(iter(iso.values()))  # Landlock on Linux, the containment on Windows
+    out = [f"agent-sandbox: {r['agent']} exited with code {r['exit_code']} after {_duration(r['duration_s'])} ({where}; {headline})"]
+    if net is None:
+        out.append("  network: not logged in this network mode")
+    else:
+        up = sum(h["bytes_up"] for h in net["hosts"])
+        down = sum(h["bytes_down"] for h in net["hosts"])
+        conns = sum(h["connections"] for h in net["hosts"])
+        out.append(f"  network: {_n(len(net['hosts']), 'host')}, {_n(conns, 'connection')}, {_size(up)} up / {_size(down)} down")
+    if net and net["denied"]:
         shown = ", ".join(f"{d['target']} x{d['count']} ({d['reason']})" for d in net["denied"][:5])
         more = f", +{len(net['denied']) - 5} more" if len(net["denied"]) > 5 else ""
         out.append(f"  blocked: {shown}{more}")
@@ -190,19 +198,21 @@ def markdown(r: dict) -> str:
         f"- Project: `{r['project']}`",
         f"- Exit code {r['exit_code']} after {_duration(r['duration_s'])}",
         f"- Backend: {r['backend']}" + (f" (gVisor platform {r['platform']})" if r["platform"] else ""),
-        f"- Landlock: {iso['landlock']}",
-        f"- Seccomp: {iso['seccomp']}",
+        *(f"- {name.capitalize()}: {value}" for name, value in iso.items()),
         f"- Allowlist: {', '.join(r['allowlist']) or '(none)'} on ports {', '.join(map(str, r['ports']))}", "",
         "## Network", "",
-        "| Destination | Connections | Up | Down | First | Last |", "|---|---:|---:|---:|---|---|",
     ]
-    lines += [f"| {h['target']} | {h['connections']} | {_size(h['bytes_up'])} | {_size(h['bytes_down'])} | {t(h['first'])} | {t(h['last'])} |" for h in net["hosts"]]
-    if not net["hosts"]:
-        lines.append("| (no connections) | | | | | |")
-    lines += ["", "### Blocked", ""]
-    lines += [f"- `{d['target']}` x{d['count']}, first at {t(d['first'])}: {d['reason']}" for d in net["denied"]] or ["None."]
-    if net["unused_allowlist"]:
-        lines += ["", f"Allowlisted but not used this session: {', '.join(net['unused_allowlist'])}"]
+    if net is None:
+        lines.append("Not logged: no proxy carried the traffic in this network mode.")
+    else:
+        lines += ["| Destination | Connections | Up | Down | First | Last |", "|---|---:|---:|---:|---|---|"]
+        lines += [f"| {h['target']} | {h['connections']} | {_size(h['bytes_up'])} | {_size(h['bytes_down'])} | {t(h['first'])} | {t(h['last'])} |" for h in net["hosts"]]
+        if not net["hosts"]:
+            lines.append("| (no connections) | | | | | |")
+        lines += ["", "### Blocked", ""]
+        lines += [f"- `{d['target']}` x{d['count']}, first at {t(d['first'])}: {d['reason']}" for d in net["denied"]] or ["None."]
+        if net["unused_allowlist"]:
+            lines += ["", f"Allowlisted but not used this session: {', '.join(net['unused_allowlist'])}"]
     changes = r["project_changes"]
     lines += ["", "## Project changes", ""]
     if changes is None:
@@ -218,14 +228,14 @@ def markdown(r: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save(r: dict, access_log: Path) -> Path:
+def save(r: dict, access_log: Path | None) -> Path:
     REPORTS.mkdir(parents=True, exist_ok=True, mode=0o700)
     stem = str(REPORTS / f"{time.strftime('%Y%m%d-%H%M%S')}-{r['agent']}")
-    Path(stem + ".json").write_text(json.dumps(r, indent=1))
-    if access_log.exists():
-        Path(stem + ".access.log").write_text(access_log.read_text(errors="replace"))
+    Path(stem + ".json").write_text(json.dumps(r, indent=1), encoding="utf-8")
+    if access_log and access_log.exists():
+        Path(stem + ".access.log").write_text(access_log.read_text(errors="replace"), encoding="utf-8")
     md = Path(stem + ".md")
-    md.write_text(markdown(r))
+    md.write_text(markdown(r), encoding="utf-8")
     return md
 
 

@@ -1,0 +1,435 @@
+"""agent-sandbox for Windows: run a coding agent (or a shell) in a Microsoft Execution
+Containers (MXC) ProcessContainer whose only network route is an allowlist proxy on the host.
+
+  agent-sandbox [--network proxy|pinned] [--verbose] [--] [COMMAND [ARGS...]]
+  agent-sandbox doctor    report what this machine supports
+  agent-sandbox report    print the latest session report
+
+Nothing is written to the terminal while the sandboxed program runs; a summary of the
+session (network activity, blocked hosts, project changes, suggestions) is printed when
+it exits and saved under %LOCALAPPDATA%\\agent-sandbox\\reports.
+"""
+
+import fnmatch
+import json
+import os
+import platform
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "libexec"))
+import report  # noqa: E402
+from allowlist_proxy import AllowlistProxy, is_private  # noqa: E402
+
+HOME = str(Path.home())
+LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.join(HOME, "AppData", "Local")
+# Not under AppData: Microsoft Store Python silently redirects writes there into its own
+# package folder, where wxc-exec (a normal process) would not find the session files.
+STATE = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "agent-sandbox"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or "~/.local/share").expanduser() / "agent-sandbox"
+USER_CONFIG = Path(os.path.expandvars(os.environ.get("AGENT_SANDBOX_CONFIG", "~/.config/agent-sandbox/config.toml"))).expanduser()
+SHELLS = {"cmd", "powershell", "pwsh", "bash", "sh"}
+# The container always starts from this environment (MXC uses process.env verbatim), plus
+# pass_env matches and the session variables. Windows replaces TEMP, TMP and LOCALAPPDATA
+# with the container's own per-run directory, which is deleted when it exits; TEMP and TMP
+# must be present for that to happen.
+WINDOWS_ENV = (
+    "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "PATH", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
+    "CommonProgramFiles(x86)", "CommonProgramW6432", "PUBLIC", "ALLUSERSPROFILE", "OS", "USERNAME", "USERDOMAIN",
+    "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+)
+
+
+def die(message: str) -> None:
+    sys.exit(f"agent-sandbox: {message}")
+
+
+def inside_sandbox() -> bool:
+    """Same test as the guards: the session token matches and its file is not writable."""
+    token, path = os.environ.get("AGENT_SANDBOX_SESSION"), os.environ.get("AGENT_SANDBOX_TOKEN_FILE")
+    if not token or not path:
+        return False
+    try:
+        if Path(path).read_text().strip() != token:
+            return False
+        open(path, "r+").close()
+        return False
+    except OSError:
+        return os.path.exists(path)
+
+
+def load_config() -> dict:
+    path = USER_CONFIG if USER_CONFIG.exists() else ROOT / "config" / "config.windows.toml"
+    return tomllib.loads(path.read_text(encoding="utf-8-sig"))  # Windows editors may add a BOM
+
+
+def expand(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(os.path.expandvars(path)))
+
+
+def existing(paths: list[str]) -> list[str]:
+    return [p for p in map(expand, paths) if os.path.exists(p)]
+
+
+def wxc_exec(config: dict) -> Path:
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+    candidates = [config.get("wxc_exec"), os.environ.get("MXC_BIN_DIR") and os.path.join(os.environ["MXC_BIN_DIR"], "wxc-exec.exe"),
+                  str(DATA / "mxc" / "node_modules" / "@microsoft" / "mxc-sdk" / "bin" / arch / "wxc-exec.exe")]
+    for c in candidates:
+        if c and os.path.isfile(expand(c)):
+            return Path(expand(c))
+    die("MXC (wxc-exec.exe) is not installed; run install.ps1 or set wxc_exec in " + str(USER_CONFIG))
+
+
+def probe(wxc: Path, config_file: Path | None = None) -> dict:
+    args = [str(wxc), "--probe"] + (["--config", str(config_file)] if config_file else [])
+    result = subprocess.run(args, capture_output=True, text=True)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return {"error": (result.stdout + result.stderr).strip() or "wxc-exec --probe produced no output"}
+
+
+def project_root() -> str:
+    try:
+        root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        root = os.getcwd()
+    root = os.path.realpath(root)
+    norm, home = os.path.normcase(root), os.path.normcase(os.path.realpath(HOME))
+    if os.path.dirname(root) == root or norm == home or home.startswith(norm + os.sep):
+        die(f"refusing to expose {root} read-write; run from inside a project directory")
+    return root
+
+
+def within(path: str, roots: list[str]) -> bool:
+    path = os.path.normcase(path)
+    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in map(os.path.normcase, roots))
+
+
+def filesystem_policy(read_write: list[str], read_only: list[str]) -> tuple[list[str], list[str]]:
+    """Read-only drive roots plus deniedPaths for everything next to the way down to a grant.
+
+    Tools canonicalize paths (git's getcwd, Node's realpath), which needs read access to
+    every ancestor of a granted path, starting at the drive root. A BaseContainer on builds
+    without enumeratePaths can only get that through a read-only grant on the drive root,
+    and that grant reaches everything below it. So every entry beside an ancestor is denied:
+    what remains readable is the ancestors themselves and the granted trees.
+    """
+    granted = read_write + read_only
+    ancestors = set()
+    for path in granted:
+        parent = os.path.dirname(path)
+        while parent not in ancestors:
+            ancestors.add(parent)
+            if os.path.dirname(parent) == parent:
+                break
+            parent = os.path.dirname(parent)
+    # The container's own profile (TEMP, LOCALAPPDATA) is created at launch under Packages.
+    # Keeping Packages as an ancestor lets that new directory through and denies existing ones.
+    ancestors.add(os.path.join(LOCALAPPDATA, "Packages"))
+    keep = {os.path.normcase(p) for p in ancestors | set(granted)}
+    denied = []
+    for parent in sorted(ancestors):
+        if within(parent, granted) or not os.path.isdir(parent):
+            continue
+        try:
+            entries = list(os.scandir(parent))
+        except OSError as e:
+            die(f"cannot list {parent} to build the filesystem policy: {e}")
+        denied += [e.path for e in entries if os.path.normcase(e.path) not in keep and deniable(e)]
+    roots = sorted({os.path.splitdrive(p)[0] + os.sep for p in granted})
+    return roots, denied
+
+
+def deniable(entry: os.DirEntry) -> bool:
+    """Links are skipped: MXC applies a deny to the link's target, so denying the legacy
+    junction "C:\\Documents and Settings" would deny C:\\Users. An access through a link is
+    checked against wherever the target is, which this policy already covers.
+    MXC also refuses to create the container if a denied file is held open without sharing
+    (pagefile.sys, NTUSER.DAT, temp files in use); nothing else can read those either."""
+    if entry.is_symlink() or entry.is_junction():
+        return False
+    if entry.is_dir():
+        return True
+    try:
+        os.close(os.open(entry.path, os.O_RDONLY))
+        return True
+    except OSError:
+        return False
+
+
+def sandbox_env(config: dict, token: str, token_file: str, proxy_url: str | None) -> list[str]:
+    patterns = [p.upper() for p in config.get("pass_env", [])]
+    env = {k: os.environ[k] for k in WINDOWS_ENV if k in os.environ}
+    env.update({k: v for k, v in os.environ.items() if any(fnmatch.fnmatchcase(k.upper(), p) for p in patterns)})
+    env.update({
+        "AGENT_SANDBOX_SESSION": token,
+        "AGENT_SANDBOX_TOKEN_FILE": token_file,
+        "AGENT_SANDBOX_BACKEND": "mxc",
+        "AMP_SKIP_UPDATE_CHECK": "1",  # the Amp binary is read-only inside
+    })
+    if proxy_url:
+        env.update({"HTTPS_PROXY": proxy_url, "HTTP_PROXY": proxy_url, "ALL_PROXY": proxy_url,
+                    "NO_PROXY": "localhost,127.0.0.1,::1", "NODE_USE_ENV_PROXY": "1"})
+    return [f"{k}={v}" for k, v in env.items()]
+
+
+def pinned_rules(hosts: list[str], ports: list[int], notes: list[str]) -> list[dict]:
+    """Per-container firewall rules for the addresses the allowlisted names have right now."""
+    cidrs = []
+    for host in hosts:
+        if host.startswith("*."):
+            notes.append(f"pinned network mode cannot allow wildcard {host!r}; list the exact names instead")
+            continue
+        try:
+            addresses = {info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+        except OSError as e:
+            notes.append(f"pinned network mode could not resolve {host}: {e}")
+            continue
+        for a in sorted(addresses):
+            if is_private(a):
+                notes.append(f"pinned network mode skipped {host} -> {a} (private address)")
+            else:
+                cidrs.append({"cidr": f"{a}/{128 if ':' in a else 32}"})
+    if not cidrs:
+        return []
+    return [{"to": cidrs, "ports": [{"protocol": "tcp", "port": p} for p in ports]}]
+
+
+def command_line(cmd: list[str]) -> str:
+    exe = shutil.which(cmd[0])
+    if not exe:
+        die(f"command not found: {cmd[0]}")
+    line = subprocess.list2cmdline([exe, *cmd[1:]])
+    if exe.lower().endswith((".cmd", ".bat")):
+        return f'cmd.exe /d /s /c "{line}"'
+    return line
+
+
+def start_failure(log: Path) -> list[str]:
+    """wxc-exec returns the workload's exit code, or its own when it could not start one."""
+    try:
+        text = log.read_text(errors="replace")
+    except OSError:
+        return ["wxc-exec wrote no log"]
+    if '"event":"mxc.ProcessExited"' in text:
+        return []
+    return [line.strip() for line in text.splitlines() if "error" in line.lower()][-10:] or ["no process was started"]
+
+
+def run(argv: list[str]) -> int:
+    mode_override, verbose = None, False
+    while argv and argv[0].startswith("-"):
+        opt = argv.pop(0)
+        if opt == "--":
+            break
+        if opt == "--network" and argv:
+            mode_override = argv.pop(0)
+        elif opt.startswith("--network="):
+            mode_override = opt.split("=", 1)[1]
+        elif opt in ("-v", "--verbose"):
+            verbose = True
+        else:
+            die(f"unknown option {opt}\n{__doc__}")
+    if inside_sandbox():
+        die("already inside a sandbox session")
+
+    config = load_config()
+    wxc = wxc_exec(config)
+    cmd = argv or [os.environ.get("COMSPEC", "cmd.exe")]
+    agent = Path(cmd[0]).stem.lower()
+    network = config.get("network", {})
+    mode = mode_override or network.get("mode", "proxy")
+    if mode not in ("proxy", "pinned"):
+        die(f"unknown network mode {mode!r} (proxy or pinned)")
+    hosts = network.get("allow", []) + network.get("agents", {}).get(agent, [])
+    ports = network.get("ports", [443])
+    notes = []  # go into the exit report: anything printed now would be wiped or garbled by a TUI
+    if agent not in SHELLS and agent not in network.get("agents", {}):
+        notes.append(f"no [network.agents] entry for {agent!r}; only [network].allow was reachable")
+
+    project = project_root()
+    cwd = os.path.realpath(os.getcwd())
+    commandline = command_line(cmd)
+    # The token is the only session file visible inside. The private files (policy with the
+    # environment, logs) of this and of later sessions live under sessions/, which exists
+    # before the policy is built and is therefore denied, like reports/.
+    for name in ("sessions", "tokens", "reports"):
+        (STATE / name).mkdir(parents=True, exist_ok=True)
+    remove_stale_sessions()
+    session = Path(tempfile.mkdtemp(prefix="s-", dir=STATE / "sessions"))
+    lock = open(session / "lock", "w")  # held open while this session runs
+    pub = STATE / "tokens" / session.name
+    pub.mkdir()
+    token = secrets.token_hex(16)
+    (pub / "token").write_text(token + "\n")
+
+    read_write = [p for p in existing(config.get("read_write", [])) if not within(p, [project])] + [project]
+    read_only = existing(config.get("read_only", [])) + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub)]
+    proxy, code, started = None, None, time.time()
+    log = session / "wxc-exec.log"
+    access_log = session / "access.log"  # None below: no proxy sees the traffic
+    try:
+        roots, denied = filesystem_policy(read_write, read_only)
+        git_start = report.git_snapshot(project)
+        proxy_url = None
+        if not hosts:
+            net = {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}}
+            net_summary = "no network (empty allowlist)"
+        elif mode == "proxy":
+            proxy = AllowlistProxy(hosts, ports, access_log)
+            proxy_url = f"http://127.0.0.1:{proxy.start()}"
+            # MXC's identity-less loopback proxy: WFP lets the container reach only this
+            # address and port, and points its WinHTTP proxy and *_PROXY variables at it.
+            net = {"egress": {"default": "deny"}, "ingress": {"default": "allow", "hostLoopback": "allow"}}
+            net_summary = f"allowlist proxy at {proxy_url} (direct egress blocked)"
+        else:
+            access_log = None
+            rules = pinned_rules(hosts, ports, notes)
+            net = {"egress": {"default": "deny", **({"allow": rules} if rules else {})},
+                   "ingress": {"default": "deny", "hostLoopback": "deny"}}
+            net_summary = f"pinned: the container firewall allows {sum(len(r['to']) for r in rules)} addresses resolved at launch"
+            notes.append("pinned network mode: any site served from an allowed address was reachable")
+        policy = {
+            "version": "1.0.0",
+            "containerId": f"agent-sandbox-{session.name}",
+            "containment": "processcontainer",
+            "process": {"commandLine": commandline, "cwd": cwd, "inheritDefaultEnv": False,
+                        "env": sandbox_env(config, token, str(pub / "token"), proxy_url)},
+            "filesystem": {"readwritePaths": read_write, "readonlyPaths": roots + read_only, "deniedPaths": denied},
+            "fallback": {"allowDaclMutation": False},  # never fall back to changing ACLs on your files
+            "ui": {"disable": False},  # many executables need user32 to initialise
+            "network": net,
+        }
+        if proxy_url:
+            policy["runtimeConfig"] = {"networkProxy": proxy_url}
+        config_file = session / "policy.json"
+        config_file.write_text(json.dumps(policy, indent=1))
+        support = probe(wxc, config_file)
+        if support.get("error"):
+            hint = ""
+            if mode == "proxy" and "hostLoopback" in str(support["error"]):
+                hint = ("\n  This Windows build cannot give a container a loopback proxy. Update Windows, or set "
+                        '[network] mode = "pinned" (weaker: see README) in ' + str(USER_CONFIG))
+            die(f"MXC rejected the sandbox policy: {support['error']}{hint}")
+        if support.get("tier") != "base-container":
+            die(f"MXC would use the {support.get('tier')!r} tier; agent-sandbox needs base-container (Windows 11 24H2 or later)")
+        if verbose:
+            print(f"agent-sandbox: tier={support['tier']} project={project} network={net_summary} denied={len(denied)} paths", file=sys.stderr)
+        child = subprocess.Popen([str(wxc), "--log-file", str(log), *(["--debug"] if verbose else []), str(config_file)],
+                                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        while True:
+            try:
+                code = child.wait()
+                break
+            except KeyboardInterrupt:
+                continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
+        failure = start_failure(log)
+        if failure:
+            code = None
+            print("agent-sandbox: MXC did not start the sandbox:", *(f"  {line}" for line in failure), sep="\n", file=sys.stderr)
+            return 126
+        return code
+    finally:
+        if proxy:
+            proxy.stop()
+        if code is not None:
+            try:
+                r = report.build(
+                    agent=agent, command=cmd, backend="mxc", platform=None, project=project, started=started,
+                    exit_code=code, allow=hosts, ports=ports,
+                    isolation={"containment": "MXC ProcessContainer (base-container tier)", "filesystem":
+                               f"project read-write, {len(read_write) - 1} more read-write and {len(read_only)} read-only grants, "
+                               f"{len(denied)} denied paths", "network": net_summary},
+                    config_path=USER_CONFIG, access_log=access_log, git_start=git_start, notes=notes)
+                path = report.save(r, access_log)
+                print("\n".join(report.summary(r, path)), file=sys.stderr)
+            except Exception as e:  # a reporting bug must not hide the agent's exit code
+                print(f"agent-sandbox: could not write the session report: {e!r}", file=sys.stderr)
+        lock.close()
+        shutil.rmtree(session, ignore_errors=True)
+        shutil.rmtree(pub, ignore_errors=True)
+
+
+def remove_stale_sessions() -> None:
+    """Sessions whose launcher was killed (for example by closing the terminal window) leave
+    their policy, which holds the passed-through environment. A running session holds its
+    lock file open, and Windows refuses to delete an open file."""
+    for session in (STATE / "sessions").iterdir():
+        try:
+            (session / "lock").unlink(missing_ok=True)
+        except OSError:
+            continue  # still running
+        shutil.rmtree(session, ignore_errors=True)
+        shutil.rmtree(STATE / "tokens" / session.name, ignore_errors=True)
+
+
+def doctor() -> int:
+    def row(name: str, ok: bool, detail: str) -> None:
+        print(f"{'ok ' if ok else 'NO '} {name:<26} {detail}")
+
+    build = sys.getwindowsversion()
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
+            ubr = winreg.QueryValueEx(key, "UBR")[0]
+    except OSError:
+        ubr = "?"
+    row("windows", build.build >= 26100, f"build {build.build}.{ubr}")
+    row("python", sys.version_info >= (3, 11), sys.version.split()[0])
+    row("git", bool(shutil.which("git")), shutil.which("git") or "not on PATH (needed for the project root and report)")
+    try:
+        config = load_config()
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        row("config", False, f"{USER_CONFIG}: {e}")
+        return 1
+    try:
+        wxc = wxc_exec(config)
+    except SystemExit:
+        row("mxc (wxc-exec)", False, "not installed: run install.ps1")
+        return 1
+    version = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Item '{wxc}').VersionInfo.ProductVersion"],
+                             capture_output=True, text=True).stdout.strip()
+    row("mxc (wxc-exec)", True, f"{version}  {wxc}")
+    p = probe(wxc)
+    facts = p.get("probes", {})
+    row("isolation tier", p.get("tier") == "base-container", str(p.get("tier", p.get("error"))))
+    loopback = facts.get("baseContainerSupportsIdentitylessLoopbackProxy", facts.get("baseContainerSupportsIngressHostLoopbackAllow", False))
+    row("loopback proxy (network)", loopback, "supported" if loopback else 'not on this build: use [network] mode = "pinned" or update Windows')
+    row("deny paths", facts.get("baseContainerSupportsDenyPaths", False), "required for the filesystem policy")
+    print(f"    note: enumeratePaths {'supported' if facts.get('baseContainerSupportsEnumeratePaths') else 'not supported'}; "
+          "the drive root is granted read-only with everything beside the granted paths denied")
+    return 0
+
+
+def main() -> int:
+    if os.name != "nt":
+        die("this is the Windows launcher; on Linux run bin/agent-sandbox")
+    argv = sys.argv[1:]
+    if argv[:1] == ["doctor"]:
+        return doctor()
+    if argv[:1] == ["report"]:
+        path = report.latest()
+        if not path:
+            die(f"no reports yet in {report.REPORTS}")
+        print(f"{path}\n\n{path.read_text(encoding='utf-8')}")
+        return 0
+    if argv[:1] in (["-h"], ["--help"], ["help"]):
+        print(__doc__)
+        return 0
+    return run(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

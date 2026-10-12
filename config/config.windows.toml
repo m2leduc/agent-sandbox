@@ -1,0 +1,77 @@
+# agent-sandbox configuration for Windows. install.ps1 copies this to
+# %USERPROFILE%\.config\agent-sandbox\config.toml. "~" and %VARIABLES% are expanded; forward
+# slashes are fine. Paths that do not exist are skipped.
+
+# Inside the sandbox nothing on disk is readable except Windows itself, the folders on the way
+# down to the paths below (names only: everything beside them is denied), and these paths.
+# The project (git root of the current directory) is always read-write.
+
+# Read-write: agent state, caches and logs.
+read_write = [
+  "~/.config/amp",              # Amp settings; its sensitive files are pinned read-only below
+  "~/.local/share/amp",         # Amp credentials and state
+  "~/.aider",                   # Aider caches and history
+  "~/.openhands",               # OpenHands settings and conversations
+  "%LOCALAPPDATA%/uv/cache",    # uv package cache
+  "%LOCALAPPDATA%/npm-cache",   # npm cache
+]
+
+# Read-only: agent binaries, toolchains, and configuration the agent must not modify.
+# A read-only path inside a read-write one wins.
+read_only = [
+  "C:/Program Files",           # system-wide toolchains (Git, Node.js, ...), like /usr on Linux
+  "C:/Program Files (x86)",
+  "%APPDATA%/npm",              # npm global packages, including the Amp CLI (self-update is disabled inside)
+  "~/.local/bin",               # uv tool entry points (aider, openhands)
+  "%APPDATA%/uv",               # uv tool environments and managed Pythons
+  "%LOCALAPPDATA%/Programs/Python",
+  "~/.local/share/agent-sandbox/shims",
+  # Add the toolchains your projects need, e.g. "~/.cargo" and "~/.rustup" (read_write if
+  # builds must download crates), "~/go", "C:/ProgramData/chocolatey".
+  "~/.gitconfig",
+  "~/.config/git",
+  "~/.config/amp/plugins",      # the sandbox guard lives here
+  "~/.config/amp/AGENTS.md",
+  "~/.config/amp/settings.json",
+  "~/.config/amp/settings.jsonc",
+  "~/.config/agent-sandbox",    # this file
+  "~/.aider.conf.yml",
+  "~/.openhands/hooks.json",
+  "~/.openhands/skills",
+]
+
+# Environment variables passed into the sandbox (glob patterns, case-insensitive). Everything
+# else is dropped except what Windows programs need to start (SystemRoot, PATH, USERPROFILE...).
+pass_env = [
+  "TERM", "COLORTERM", "TERM_PROGRAM", "WT_SESSION", "LANG", "TZ",
+  "EDITOR", "VISUAL", "NO_COLOR", "FORCE_COLOR",
+  "AMP_*", "*_API_KEY", "*_API_BASE", "AIDER_*", "LLM_*", "OPENHANDS_*", "LITELLM_*",
+]
+
+[network]
+# "proxy"  = the only route out is an allowlist proxy on this machine (default). Needs a
+#            Windows build where MXC supports an identity-less loopback proxy; run
+#            `agent-sandbox doctor` to check.
+# "pinned" = no proxy: the container firewall allows the addresses the allowlisted names
+#            resolve to at launch. Weaker: wildcards can't be pinned, any site that shares an
+#            allowed address (CDNs) is reachable, and connections are not logged.
+mode = "proxy"
+# Destination ports allowed.
+ports = [443]
+# Hosts reachable from every agent. "example.com" matches exactly; "*.example.com"
+# matches subdomains only.
+allow = []
+
+# Extra hosts per agent, selected by the command's name without extension.
+# Run `agent-sandbox <agent>` once and add what the exit summary reports as blocked.
+[network.agents]
+amp = ["ampcode.com", "*.ampcode.com", "authapi.ampcode.com"]  # exact name for pinned mode
+aider = [
+  "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
+  "api.deepseek.com", "pypi.org", "raw.githubusercontent.com",
+]
+openhands = [
+  "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
+  "llm-proxy.app.all-hands.dev", "app.all-hands.dev", "raw.githubusercontent.com",
+]
+# `agent-sandbox` with no command (or cmd/powershell) opens a shell with only [network].allow.

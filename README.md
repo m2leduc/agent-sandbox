@@ -2,7 +2,8 @@
 
 Runs coding agents (Amp, Aider, OpenHands) on stock Ubuntu under WSL2 inside a sandbox
 whose only network route is a domain allowlist. Each agent also gets a guard that refuses
-to work if you forget to start it through the sandbox.
+to work if you forget to start it through the sandbox. A native Windows version built on
+Microsoft Execution Containers is described in [Windows](#windows).
 
 ```
 agent-sandbox amp            # or: aider, openhands, or no argument for a sandboxed shell
@@ -333,3 +334,89 @@ outside and allowed inside. On a WSL2 machine (kernel 6.6.87.2), the bwrap backe
 passed and gVisor systrap crashed as described above. The orb reproduces that crash by
 holding a seccomp listener the way WSL's init does, and the full suite passes there with
 the automatic ptrace fallback. Run `tests/smoke.sh` on your machine to confirm.
+
+## Windows
+
+`bin\agent-sandbox.cmd` runs the same agents natively on Windows 11, in a
+[Microsoft Execution Containers](https://github.com/microsoft/mxc) (MXC) ProcessContainer.
+No administrator rights, no WSL, and no system changes are needed.
+
+```
+agent-sandbox amp            # or: aider, openhands, or no argument for a sandboxed cmd.exe
+agent-sandbox doctor         # what this Windows build supports
+agent-sandbox report         # the latest session report
+```
+
+### Install (Windows 11 24H2 or later)
+
+Needs Python 3.11+ (python.org or Microsoft Store), Git and Node.js. Then:
+
+```
+powershell -ExecutionPolicy Bypass -File install.ps1   # re-runnable; never overwrites files you edited
+python tests\smoke-windows.py                         # verifies every boundary on this machine
+```
+
+`install.ps1` installs MXC's `wxc-exec.exe` (from the `@microsoft/mxc-sdk` npm package) into
+`~\.local\share\agent-sandbox\mxc`, copies the config, guard, guidance and launch shims to
+the same places as on Linux, and puts the shims first and `~\.local\bin` on your user PATH.
+
+**The Amp guard applies to every Amp process on the machine that runs outside the sandbox,
+including Amp runners that execute remote threads on this PC.** Start those through
+`agent-sandbox amp` too, or don't install the guard.
+
+### How it works
+
+MXC picks the `base-container` tier (Windows' Process Security Environment) and the
+launcher refuses anything weaker, so your files' ACLs are never changed. `wxc-exec`
+passes your console straight to the agent: TUIs get a real ConPTY with raw input, the
+window size and resize events.
+
+- **Filesystem.** Git and Node canonicalize paths, which needs read access to every folder
+  above a granted path. A container can only get that by a read-only grant on the drive
+  root, and on current builds that grant reaches the whole drive. So the launcher also
+  denies every entry beside the way down to each granted path: what stays visible is
+  Windows, the granted paths, and the names in the folders above them. Links are not
+  denied themselves (MXC would deny their target); an access through a link is checked
+  where it lands. The project is read-write. `%TEMP%` and `%LOCALAPPDATA%` are the
+  container's own per-run folders, deleted on exit.
+- **Network.** Two modes, set by `[network] mode` or `--network`:
+  - `proxy` (default) gives the container one route: an allowlist proxy in the launcher on
+    a random loopback port. It applies Squid's rules in the same order (CONNECT only,
+    allowed ports, name check before any DNS lookup, no private addresses) and writes the
+    same log format, so the report is the same as on Linux. This needs MXC's identity-less
+    loopback proxy, which current Windows builds don't have yet; the launcher then refuses
+    to start and says so.
+  - `pinned` needs no proxy: the container firewall allows only the addresses the
+    allowlisted names resolve to at launch. It is weaker: wildcards can't be pinned (list
+    exact names), any site served from an allowed address (CDNs) is reachable, and
+    connections are not logged.
+- **Environment.** An allowlist, as on Linux, plus what Windows programs need to start
+  (`SystemRoot`, `PATH`, `USERPROFILE`, ...).
+- **Guards.** The session token file is read-only inside and writable outside; the Amp
+  plugin and the `aider`/`openhands` launch shims check both the token and that.
+- **Reports.** Same format and location (`~\.local\state\agent-sandbox\reports`) as on
+  Linux. The session's private files (policy, logs) and the reports are denied inside.
+
+### Windows gaps
+
+- No seccomp equivalent: the container limits objects (files, network, UI), not system calls.
+- On builds without `enumeratePaths`, the names (not contents) of files beside the way down
+  to a granted path are listable, and entries created there during a session are readable.
+  Files held open without sharing (`NTUSER.DAT`, `pagefile.sys`) can't be denied, but nothing
+  else can read them either.
+- Inside, the system DNS resolver answers any name once the container has network access,
+  so DNS can carry data out. Linux has no DNS inside.
+- Writes to the rest of `%USERPROFILE%` fail instead of landing in a scratch home.
+- OpenHands' `PreToolUse` hook is a POSIX shell command, so on Windows only the launch shim
+  guards OpenHands.
+- After a Ctrl-C in a cooked-mode program (a shell, not a TUI), `cmd.exe` asks "Terminate
+  batch job (Y/N)?" when the session ends. Either answer is fine.
+- Microsoft Store Python redirects writes under `AppData`, so all agent-sandbox state lives
+  under `~\.local`, never `AppData`.
+- When MXC 1.0.0 fails to create a container, it leaves an empty
+  `%LOCALAPPDATA%\Packages\sandbox.{guid}` folder behind. Successful runs leave nothing.
+
+Tested on Windows 11 Home 26H2 build 26300.9457 with MXC 1.0.0 (`base-container` tier, no
+loopback proxy support): every check in `tests\smoke-windows.py` passed in `pinned` mode,
+the proxy's rules passed on the host, and real `amp threads list` calls and the Amp TUI
+worked inside. Proxy mode could not run inside on this build.

@@ -2,7 +2,7 @@
 // Blocks every tool call unless this Amp process was started with `agent-sandbox amp`.
 // Do not import it into your personal plugins: those also load in orbs, where it would block everything.
 import type { PluginAPI } from '@ampcode/plugin'
-import { readFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync } from 'node:fs'
 
 export const description = 'Blocks all tool calls unless Amp runs inside agent-sandbox.'
 
@@ -13,10 +13,23 @@ const BLOCKED =
 function insideSandbox(): boolean {
 	const expected = process.env.AGENT_SANDBOX_SESSION
 	if (!expected) return false
+	// Linux: only the sandbox can have this file, because creating /run/... needs root.
+	// Windows: the launcher names the file; inside the sandbox it is read-only, outside it is
+	// your own writable file.
+	const windows = process.platform === 'win32'
+	const tokenFile = windows ? process.env.AGENT_SANDBOX_TOKEN_FILE : '/run/agent-sandbox/session/token'
+	if (!tokenFile) return false
 	try {
-		return readFileSync('/run/agent-sandbox/session/token', 'utf8').trim() === expected
+		if (readFileSync(tokenFile, 'utf8').trim() !== expected) return false
 	} catch {
 		return false
+	}
+	if (!windows) return true
+	try {
+		closeSync(openSync(tokenFile, 'r+'))
+		return false
+	} catch {
+		return true
 	}
 }
 
