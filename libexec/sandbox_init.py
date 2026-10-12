@@ -11,6 +11,7 @@
 """
 
 import ctypes
+import json
 import os
 import shutil
 import signal
@@ -157,8 +158,13 @@ def main() -> None:
         except OSError as e:
             summary = f"WARNING: Landlock not applied ({e}); bubblewrap isolation still applies"
         os.environ["AGENT_SANDBOX_LANDLOCK_STATUS"] = summary
-        if os.environ.get("AGENT_SANDBOX_VERBOSE") == "1" or summary.startswith("WARNING"):
+        if os.environ.get("AGENT_SANDBOX_VERBOSE") == "1":
             print(f"agent-sandbox: {summary}", file=sys.stderr)
+        # The launcher puts this in the exit report; printing it here would be wiped by a TUI.
+        status_fd = os.environ.pop("AGENT_SANDBOX_STATUS_FD", "")
+        if status_fd.isdigit():
+            os.write(int(status_fd), json.dumps({"landlock": summary}).encode())
+            os.close(int(status_fd))
 
     if not shutil.which(argv[0]):
         sys.exit(f"agent-sandbox: command not found inside the sandbox: {argv[0]} (is its directory listed in read_only?)")

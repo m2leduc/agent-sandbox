@@ -5,6 +5,11 @@ whose only network route is a Squid allowlist proxy on the host.
 
   agent-sandbox [--backend bwrap|gvisor] [--verbose] [--] [COMMAND [ARGS...]]
   agent-sandbox doctor    report what this machine supports
+  agent-sandbox report    print the latest session report
+
+Nothing is written to the terminal while the sandboxed program runs; a summary of the
+session (network activity, blocked hosts, project changes, suggestions) is printed when
+it exits and saved under ~/.local/state/agent-sandbox/reports.
 """
 
 import fnmatch
@@ -25,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LIBEXEC = ROOT / "libexec"
 sys.path.insert(0, str(LIBEXEC))
+import report  # noqa: E402
 import seccomp_policy  # noqa: E402
 from sandbox_init import PROXY_PORT, landlock_abi  # noqa: E402
 
@@ -110,7 +116,7 @@ def squid_config(session: Path, port: int, hosts: list[str], ports: list[int]) -
 http_port 127.0.0.1:{port}
 pid_filename {session}/squid.pid
 cache_log {session}/cache.log
-logformat agentsandbox %tl %Ss/%03>Hs %rm %ru
+logformat agentsandbox %ts.%03tu %tr %Ss/%03>Hs %rm %ru %>st %<st
 access_log stdio:{session}/access.log agentsandbox
 coredump_dir {session}
 netdb_filename none
@@ -265,7 +271,7 @@ def gvisor_platform(config: dict) -> str:
     return platform
 
 
-def report_runsc_failure(session: Path, verbose: bool) -> None:
+def report_runsc_failure(session: Path, verbose: bool) -> bool:
     """runsc exits 128 when it (not the sandboxed command) fails: show why and keep the logs."""
     logs = session / "runsc-logs"
     lines = []
@@ -274,7 +280,7 @@ def report_runsc_failure(session: Path, verbose: bool) -> None:
             if any(k in line for k in ("FATAL", "panic: ", "fatal error: ")):
                 lines.append(f"{log.name}: {line.strip()}")
     if not lines:
-        return  # the sandboxed command itself exited 128
+        return False  # the sandboxed command itself exited 128
     keep = Path("~/.cache/agent-sandbox").expanduser() / f"runsc-failure-{time.strftime('%Y%m%d-%H%M%S')}"
     shutil.copytree(logs, keep, dirs_exist_ok=True)
     spec = json.loads((session / "bundle" / "config.json").read_text())
@@ -286,6 +292,7 @@ def report_runsc_failure(session: Path, verbose: bool) -> None:
     print(f"  full logs and the OCI spec: {keep}  (rerun with --verbose for a syscall trace)", file=sys.stderr)
     if verbose:
         print("  WARNING: --verbose logs contain environment values such as API keys; redact before sharing", file=sys.stderr)
+    return True
 
 
 def run(argv: list[str]) -> int:
@@ -319,8 +326,10 @@ def run(argv: list[str]) -> int:
     agent = os.path.basename(cmd[0])
     network = config.get("network", {})
     hosts = network.get("allow", []) + network.get("agents", {}).get(agent, [])
+    # Notices go into the exit report: anything printed now would be wiped or garbled by a TUI.
+    notes = []
     if agent not in SHELLS and agent not in network.get("agents", {}):
-        print(f"agent-sandbox: no [network.agents] entry for {agent!r}; only [network].allow is reachable", file=sys.stderr)
+        notes.append(f"no [network.agents] entry for {agent!r}; only [network].allow was reachable")
 
     project = project_root()
     cwd = os.path.realpath(os.getcwd())
@@ -337,7 +346,9 @@ def run(argv: list[str]) -> int:
     env = sandbox_env(config, token, backend)
     if verbose:
         env["AGENT_SANDBOX_VERBOSE"] = "1"
-    pass_fds, proxy = (), []
+    git_start = report.git_snapshot(project)
+    started = time.time()
+    pass_fds, proxy, status_r, code, platform = (), [], None, None, None
     try:
         proxy = start_proxy(session, hosts, network.get("ports", [443]))
         if backend == "bwrap":
@@ -345,9 +356,12 @@ def run(argv: list[str]) -> int:
                 seccomp_policy.compile_bpf(str(session / "seccomp.bpf"))
             except ImportError:
                 die("python3-seccomp is not installed: sudo apt install python3-seccomp")
-            pass_fds = (os.open(session / "seccomp.bpf", os.O_RDONLY),)
+            # sandbox_init reports Landlock's status on this pipe and closes it before the agent starts.
+            status_r, status_w = os.pipe()
+            pass_fds = (os.open(session / "seccomp.bpf", os.O_RDONLY), status_w)
             links, dirs = system_dirs()
             env.update({
+                "AGENT_SANDBOX_STATUS_FD": str(status_w),
                 "AGENT_SANDBOX_LANDLOCK": "1",
                 "AGENT_SANDBOX_LANDLOCK_RO": os.pathsep.join(dirs + read_only + [INSIDE_DIR]),
                 "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join([*PRIVATE_TMP, "/dev", "/proc", HOME, project, *read_write]),
@@ -361,11 +375,14 @@ def run(argv: list[str]) -> int:
             detail = f" platform={platform}" if backend == "gvisor" else ""
             print(f"agent-sandbox: backend={backend}{detail} project={project} hosts={hosts}", file=sys.stderr)
         child = subprocess.Popen(command, env=env, pass_fds=pass_fds)
+        for fd in pass_fds:
+            os.close(fd)
         while True:
             try:
                 code = child.wait()
-                if backend == "gvisor" and code == 128:
-                    report_runsc_failure(session, verbose)
+                if backend == "gvisor" and code == 128 and report_runsc_failure(session, verbose):
+                    code = None  # gVisor never started the agent: nothing to report
+                    return 128
                 return 128 - code if code < 0 else code
             except KeyboardInterrupt:
                 continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
@@ -377,20 +394,22 @@ def run(argv: list[str]) -> int:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        report_denials(session / "access.log")
+        if code is not None:  # the sandbox ran: report what happened
+            landlock = "n/a (gVisor does not implement Landlock)" if backend == "gvisor" else "status unknown"
+            if status_r is not None:
+                with os.fdopen(status_r) as status:
+                    landlock = json.loads(status.read() or "{}").get("landlock", landlock)
+            try:
+                r = report.build(
+                    agent=agent, command=cmd, backend=backend, platform=platform, project=project, started=started,
+                    exit_code=128 - code if code < 0 else code, allow=hosts, ports=network.get("ports", [443]),
+                    isolation={"landlock": landlock, "seccomp": "libseccomp BPF via bwrap" if backend == "bwrap" else "OCI profile in the gVisor Sentry"},
+                    config_path=USER_CONFIG, access_log=session / "access.log", git_start=git_start, notes=notes)
+                path = report.save(r, session / "access.log")
+                print("\n".join(report.summary(r, path)), file=sys.stderr)
+            except Exception as e:  # a reporting bug must not hide the agent's exit code
+                print(f"agent-sandbox: could not write the session report: {e!r}", file=sys.stderr)
         shutil.rmtree(session, ignore_errors=True)
-
-
-def report_denials(log: Path) -> None:
-    try:
-        lines = log.read_text().splitlines()
-    except OSError:
-        return
-    # agentsandbox logformat: [time] STATUS METHOD URL; time is "[dd/Mon/yyyy:hh:mm:ss +zone]"
-    denied = sorted({f[-1] for f in (line.split() for line in lines) if len(f) >= 3 and f[-3].startswith("TCP_DENIED/")})
-    if denied:
-        print(f"agent-sandbox: blocked outbound connections to: {', '.join(denied)}\n"
-              f"  add hosts you trust to [network] in {USER_CONFIG}", file=sys.stderr)
 
 
 def doctor() -> int:
@@ -440,6 +459,12 @@ def main() -> int:
     argv = sys.argv[1:]
     if argv[:1] == ["doctor"]:
         return doctor()
+    if argv[:1] == ["report"]:
+        path = report.latest()
+        if not path:
+            die(f"no reports yet in {report.REPORTS}")
+        print(f"{path}\n\n{path.read_text()}")
+        return 0
     if argv[:1] in (["-h"], ["--help"], ["help"]):
         print(__doc__)
         return 0

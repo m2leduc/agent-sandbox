@@ -60,6 +60,7 @@ elif check == "threads":  # the filter must not break pthread_create (glibc trie
 sys.exit(0 if ok else 1)
 EOF
 export AGENT_SANDBOX_CONFIG="$work/config.toml"
+export XDG_STATE_HOME="$work/state"   # keep session reports out of your real report directory
 cd "$work/project" || exit 1
 failures=0
 
@@ -102,6 +103,8 @@ for backend in "${backends[@]}"; do
 	expect "plain HTTP is refused" 22 inside "curl -fsS -m 15 -o /dev/null http://example.com"
 	expect "allowlisted name resolving to 127.0.0.1 is refused" 56 inside "curl -sS -m 15 -o /dev/null https://localtest.me"
 	expect "no DNS resolution inside" 2 inside "getent hosts example.com"
+	expect "nothing reaches the terminal before the agent's output" 0 sh -c "'$sandbox' --backend $backend -- python3 -c 'print(\"FIRST\")' 2>&1 </dev/null | head -1 | grep -qx FIRST"
+	expect "exit report lists the blocked host" 0 sh -c "'$sandbox' --backend $backend -- curl -s -o /dev/null https://pypi.org 2>&1 </dev/null | grep -q 'blocked: pypi.org:443' && grep -q pypi.org \"\$(ls -t '$work'/state/agent-sandbox/reports/*.md | head -1)\""
 	expect "proxy relay errors stay off the agent's terminal" 1 sh -c "'$sandbox' --backend $backend -- python3 .probe.py tunnel_abort 2>&1 </dev/null | grep socat"
 	for probe in userns io_uring ptrace vsock x32; do
 		expect "seccomp: $probe denied" 0 inside "python3 .probe.py $probe"

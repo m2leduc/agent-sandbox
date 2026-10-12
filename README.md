@@ -159,8 +159,8 @@ working *on* this repo don't load it. `install.sh` places it at:
 ## Configuration
 
 `~/.config/agent-sandbox/config.toml` holds the backend, read-only and read-write paths,
-environment pass-through, and the allowlist (global and per agent). When the sandbox
-exits, it prints the hosts it blocked so you can add the ones you trust. Inside:
+environment pass-through, and the allowlist (global and per agent). Use the
+[session report](#session-reports) to tune it. Inside:
 
 - Only the git root of the current directory is writable. `$HOME` is an empty tmpfs plus
   the listed paths. `/tmp` and `/var/tmp` are fresh per-session tmpfs mounts (mode 1777,
@@ -171,6 +171,42 @@ exits, it prints the hosts it blocked so you can add the ones you trust. Inside:
   WSL interop (`/run/WSL`, `/mnt/c`, Windows `PATH` entries) are not passed through.
 - Amp self-update is disabled (`AMP_SKIP_UPDATE_CHECK=1`) because its binary is mounted
   read-only. Update it outside the sandbox.
+
+## Session reports
+
+Nothing is written to the terminal while the agent runs. The relay inside the sandbox,
+Squid, socat and runsc all log to files, and launcher notices are collected for the
+report. That keeps interactive agents' displays intact. When the agent exits, a summary
+is printed:
+
+```
+agent-sandbox: amp exited with code 0 after 42m10s (bwrap; Landlock ABI 3 enforced; ...)
+  network: 4 hosts, 312 connections, 4.1 MB up / 88.0 MB down
+  blocked: pypi.org:443 x3 (not in allowlist), localtest.me:443 x1 (resolves to a private, ...)
+  project: 2 new commits, 7 files changed (1 added, 6 modified)
+  suggestion: if these are expected, add "pypi.org" to [network.agents].amp in ~/.config/...
+  report: ~/.local/state/agent-sandbox/reports/20261012-113234-amp.md
+```
+
+The full report (Markdown, JSON, and the raw Squid log) is written to
+`$XDG_STATE_HOME/agent-sandbox/reports/`, which is never mounted into the sandbox, so the
+agent can't edit it. `agent-sandbox report` prints the latest one. It contains:
+
+- **Network:** every destination with connection counts, bytes up and down, and first
+  and last use; every blocked attempt with its reason (not allowlisted, wrong port,
+  plain HTTP, or resolves to a private address); and allowlist entries the session
+  never used.
+- **Project:** commits made during the session, and files whose content changed. Edits
+  that predate the session are excluded, because each file's content is fingerprinted
+  at start. No objects are written to `.git`.
+- **Isolation:** backend, gVisor platform, Landlock status as applied inside the sandbox,
+  and the seccomp mode.
+- **Suggestions:** the exact hosts to add if the blocks were legitimate. The config is
+  never edited automatically.
+
+Not covered: the commands the agent ran, individual seccomp or Landlock denials (the
+kernel only reports these to root-readable audit logs), changes to git-ignored files,
+and writes to the agent's own state directories.
 
 ## Troubleshooting gVisor
 
