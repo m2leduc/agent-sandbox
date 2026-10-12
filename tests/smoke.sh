@@ -97,6 +97,7 @@ inside() { "$sandbox" --backend "$backend" -- sh -c "$1" </dev/null; }
 guard=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$repo/hooks/openhands/hooks.json")
 
 expect "guard blocks outside the sandbox" 2 sh -c "$guard"
+expect "refuses to start outside a git repository" 1 sh -c "cd '$work/plain' && '$sandbox' -- touch '$work/plain/f' </dev/null || test -e '$work/plain/f'"
 expect "launch shim refuses outside the sandbox" 126 sh -c "ln -s '$repo/hooks/shims/require-sandbox' '$work/aider' && '$work/aider'"
 # A submodule whose .git the agent could have pointed at a repository it wrote.
 git init -q sub && git -C sub -c user.name=t -c user.email=t@t commit -q --allow-empty -m s && git add sub 2>/dev/null
@@ -111,7 +112,6 @@ for backend in "${backends[@]}"; do
 	expect "project is writable" 0 inside "touch '$work/project/f'"
 	expect "PATH can't replace agent-sandbox's tools" 1 sh -c "PATH='$work/fakebin':\$PATH '$sandbox' --backend $backend -- true </dev/null; test -e '$work/fake-ran'"
 	expect "the project's .git is read-only (config, hooks, commondir, rename)" 0 inside "! git config core.fsmonitor x && ! touch .git/hooks/pre-push && ! touch .git/commondir && ! mv .git .git-old"
-	expect "no .git can be created in a project without one" 1 sh -c "cd '$work/plain' && '$sandbox' --backend $backend -- git init -q </dev/null; test -e '$work/plain/.git'"
 	git config core.worktree "$work"
 	expect "the project root ignores git config (core.worktree)" 1 sh -c "'$sandbox' --backend $backend -- touch '$work/escaped' </dev/null; test -e '$work/escaped'"
 	git config --unset core.worktree

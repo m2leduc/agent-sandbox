@@ -176,9 +176,11 @@ environment pass-through, and the allowlist (global and per agent). Use the
 [session report](#session-reports) to tune it. Inside:
 
 - Only the project is writable: the nearest directory above the current one that has a
-  `.git`, or the current directory if there is none. The launcher finds it by looking for
-  `.git` itself, not by asking git, because git follows repository settings such as
-  `core.worktree` that the agent could have changed. `$HOME` is an empty tmpfs plus
+  `.git`. Outside a git repository the launcher refuses to start (run `git init` first), so
+  starting it from an arbitrary directory such as `~/.ssh` never makes that directory
+  writable. The launcher finds the root by looking for `.git` itself, not by asking git,
+  because git follows repository settings such as `core.worktree` that the agent could
+  have changed. `$HOME` is an empty tmpfs plus
   the listed paths. `/tmp` and `/var/tmp` are fresh per-session tmpfs mounts (mode 1777,
   RAM-backed). The host's temp files are invisible, and the sandbox's are discarded on
   exit. `TMPDIR` is not passed through. Read-only entries are mounted last and win, which keeps the guards,
@@ -191,9 +193,7 @@ environment pass-through, and the allowlist (global and per agent). Use the
     and `hooks` isn't enough: a `.git/commondir` file, a renamed `.git`, or a new
     submodule each bring in a config the agent wrote. Agents can read history and diffs
     but can't commit, stage, or stash; you review and commit their changes. Aider's
-    automatic commits are turned off inside (`AIDER_AUTO_COMMITS=false`). A project
-    without `.git` gets an empty read-only placeholder for the session, so the agent can't
-    create one.
+    automatic commits are turned off inside (`AIDER_AUTO_COMMITS=false`).
   - **agent-sandbox's own directory is read-only** in case it lies inside the project.
   - **Package caches are sandbox-only.** Paths listed under `private` (by default
     `~/.cache/uv` and `~/.npm`) get their own persistent directory under

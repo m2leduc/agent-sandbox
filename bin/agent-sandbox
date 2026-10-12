@@ -90,11 +90,15 @@ def private_dirs(paths: list[str]) -> list[tuple[str, str]]:
 
 
 def project_root() -> str:
-    """The nearest directory with a .git entry, else the current directory. Not `git rev-parse`:
-    git follows repository-controlled settings (core.worktree, GIT_DIR), which would let a
-    repository choose what becomes writable."""
+    """The nearest directory with a .git entry. Not `git rev-parse`: git follows
+    repository-controlled settings (core.worktree, GIT_DIR), which would let a repository
+    choose what becomes writable. Outside a git repository the launcher refuses, so starting
+    it from an arbitrary directory (~/.ssh, ~/.config) never makes that directory writable."""
     cwd = os.path.realpath(os.getcwd())
-    root = next((d for d in (cwd, *map(str, Path(cwd).parents)) if os.path.lexists(os.path.join(d, ".git"))), cwd)
+    root = next((d for d in (cwd, *map(str, Path(cwd).parents)) if os.path.lexists(os.path.join(d, ".git"))), None)
+    if root is None:
+        die(f"{cwd} is not inside a git repository; only a repository's root can be made writable "
+            "(run `git init` in the project directory first)")
     home = os.path.realpath(HOME)
     if root == "/" or root == home or home.startswith(root + "/"):
         die(f"refusing to expose {root} read-write; run from inside a project directory")
@@ -398,10 +402,6 @@ def run(argv: list[str]) -> int:
     git_start = report.git_snapshot(project)
     started = time.time()
     pass_fds, proxy, status_r, code, platform = (), [], None, None, None
-    # Without a .git the agent could create one, with a config your shell prompt runs here.
-    placeholder = not os.path.lexists(git_dir)
-    if placeholder:
-        os.mkdir(git_dir)
     try:
         proxy = start_proxy(session, hosts, network.get("ports", [443]))
         try:
@@ -466,11 +466,6 @@ def run(argv: list[str]) -> int:
             except Exception as e:  # a reporting bug must not hide the agent's exit code
                 print(f"agent-sandbox: could not write the session report: {e!r}", file=sys.stderr)
         shutil.rmtree(session, ignore_errors=True)
-        if placeholder:
-            try:
-                os.rmdir(git_dir)
-            except OSError:
-                pass
 
 
 def doctor() -> int:

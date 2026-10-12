@@ -12,6 +12,7 @@ gvisor_platform = "auto"
 # Inside the sandbox $HOME is an empty tmpfs; only the paths below are mounted into it.
 # The project (the nearest directory above the current one that has a .git) is always mounted
 # read-write, except its .git, which is read-only: git runs a repository's config and hooks.
+# Outside a git repository agent-sandbox refuses to start.
 
 # Read-write: agent state, caches and logs.
 read_write = [
