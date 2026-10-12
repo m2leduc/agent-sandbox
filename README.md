@@ -162,11 +162,37 @@ working *on* this repo don't load it. `install.sh` places it at:
 environment pass-through, and the allowlist (global and per agent). Use the
 [session report](#session-reports) to tune it. Inside:
 
-- Only the git root of the current directory is writable. `$HOME` is an empty tmpfs plus
+- Only the project is writable: the nearest directory above the current one that has a
+  `.git`, or the current directory if there is none. The launcher finds it by looking for
+  `.git` itself, not by asking git, because git follows repository settings such as
+  `core.worktree` that the agent could have changed. `$HOME` is an empty tmpfs plus
   the listed paths. `/tmp` and `/var/tmp` are fresh per-session tmpfs mounts (mode 1777,
   RAM-backed). The host's temp files are invisible, and the sandbox's are discarded on
   exit. `TMPDIR` is not passed through. Read-only entries are mounted last and win, which keeps the guards,
   `config.toml`, and agent binaries immutable from inside.
+- Nothing the host runs later is writable, because a write there would run outside the
+  sandbox:
+  - **The project's `.git` is read-only.** Git runs commands from a repository's config
+    (`core.fsmonitor` runs on every `git status`, including your shell prompt's and your
+    editor's) and from its hooks (`pre-push` runs when you push). Pinning only `config`
+    and `hooks` isn't enough: a `.git/commondir` file, a renamed `.git`, or a new
+    submodule each bring in a config the agent wrote. Agents can read history and diffs
+    but can't commit, stage, or stash; you review and commit their changes. Aider's
+    automatic commits are turned off inside (`AIDER_AUTO_COMMITS=false`). A project
+    without `.git` gets an empty read-only placeholder for the session, so the agent can't
+    create one.
+  - **agent-sandbox's own directory is read-only** in case it lies inside the project.
+  - **Package caches are sandbox-only.** Paths listed under `private` (by default
+    `~/.cache/uv` and `~/.npm`) get their own persistent directory under
+    `~/.cache/agent-sandbox/home` instead of the host's. The host runs code from these
+    caches: uv hard-links cached files into every venv, and `npx` runs packages from
+    `~/.npm/_npx`. Don't move them to `read_write`.
+  - **Hard-linked project files are copied first.** A venv that uv created on the host is
+    hard-linked to uv's cache, and pnpm links `node_modules` to its store. A write to such a
+    file inside would change the cache for every host venv, so the launcher replaces
+    project files that have other hard links with copies before each session (the report
+    says how many). This walks the project at every launch and the copies use disk space.
+    Setting `UV_LINK_MODE=copy` on the host avoids both.
 - Environment variables are an allowlist. `GITHUB_TOKEN`, `AWS_*`, SSH agent sockets, and
   WSL interop (`/run/WSL`, `/mnt/c`, Windows `PATH` entries) are not passed through.
 - Amp self-update is disabled (`AMP_SKIP_UPDATE_CHECK=1`) because its binary is mounted
@@ -183,7 +209,7 @@ is printed:
 agent-sandbox: amp exited with code 0 after 42m10s (bwrap; Landlock ABI 3 enforced; ...)
   network: 4 hosts, 312 connections, 4.1 MB up / 88.0 MB down
   blocked: pypi.org:443 x3 (not in allowlist), localtest.me:443 x1 (resolves to a private, ...)
-  project: 2 new commits, 7 files changed (1 added, 6 modified)
+  project: 0 new commits, 7 files changed (1 added, 6 modified)
   suggestion: if these are expected, add "pypi.org" to [network.agents].amp in ~/.config/...
   report: ~/.local/state/agent-sandbox/reports/20261012-113234-amp.md
 ```
@@ -252,6 +278,18 @@ when host-kernel isolation matters more than speed.
   Review new repos' `.amp/` and `.openhands/` directories.
 - `~/.config/amp/settings.json(c)` is pinned read-only only if it exists when the sandbox
   starts.
+- **Git repositories the agent creates inside the project are still untrusted.** Git
+  runs a repository's config in whatever directory you run it, so `cd`-ing into a
+  directory the agent made into a repository (or a bare repository) runs its
+  `core.fsmonitor` from your shell prompt, and editors that scan subfolders for
+  repositories do the same. Your `git status` in the project also runs inside each
+  submodule, whose `.git` file is in the writable tree. The launcher's own git calls skip
+  submodules. To close these on the host, set `git config --global diff.ignoreSubmodules all`
+  and `git config --global safe.bareRepository explicit`, and treat new nested `.git`
+  directories as you would an untrusted clone.
+- Configs installed before `private` existed still list `~/.cache/uv` and `~/.npm` under
+  `read_write`. `install.sh` keeps your edited config and writes the new one to
+  `config.toml.new`; move those two entries to `private`.
 - Allowlisted hosts are still exfiltration channels (for example `raw.githubusercontent.com`).
   The agent can also read the credentials it needs to run.
 - Squid checks the `CONNECT` hostname, not the TLS SNI or the HTTP `Host` header inside

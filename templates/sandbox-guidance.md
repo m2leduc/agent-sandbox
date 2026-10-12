@@ -13,7 +13,10 @@ can read it, you are on the user's own machine, not in a cloud sandbox.
 
 ## What the sandbox allows
 
-- **Filesystem:** only the current project (its git root) is writable. `$HOME` is an empty
+- **Filesystem:** only the current project (its git root) is writable, except its `.git`,
+  which is read-only: you can read history and diffs but cannot commit, stage, stash, or
+  change git config or hooks. Leave your changes in the working tree for the user to review
+  and commit. Package caches such as `~/.cache/uv` and `~/.npm` are the sandbox's own. `$HOME` is an empty
   scratch directory, except for the agent's own state and the read-only tools that are
   mounted into it. `/tmp` and `/var/tmp` are private, RAM-backed, and discarded on exit. `~/.ssh`, cloud credentials,
   other projects, and Windows drives (`/mnt/c`) are not mounted.
@@ -21,8 +24,7 @@ can read it, you are on the user's own machine, not in a cloud sandbox.
   (`HTTPS_PROXY=http://127.0.0.1:3128`) that only allows hosts on the user's allowlist.
   Plain HTTP, other ports, and hosts that resolve to private or loopback addresses are
   refused.
-- **Credentials:** there are no SSH keys and no git push credentials. Commit locally and let
-  the user push.
+- **Credentials:** there are no SSH keys and no git push credentials.
 
 ## Rules
 

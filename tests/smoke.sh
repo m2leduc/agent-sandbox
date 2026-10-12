@@ -8,12 +8,17 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 sandbox="$repo/bin/agent-sandbox"
 work=$(mktemp -d)
 marker="agent-sandbox-smoke-$$"
-trap 'rm -rf "$work" /tmp/$marker.* /var/tmp/$marker.*' EXIT
+private_store="$HOME/.cache/agent-sandbox/home/.cache/$marker"
+trap 'rm -rf "$work" /tmp/$marker.* /var/tmp/$marker.* "$HOME/.cache/$marker" "$private_store"' EXIT
 touch "/tmp/$marker.host" "/var/tmp/$marker.host"
-mkdir "$work/project" && git -C "$work/project" init -q
-cat >"$work/config.toml" <<'EOF'
+mkdir -p "$HOME/.cache/$marker" && touch "$HOME/.cache/$marker/host"
+mkdir "$work/project" "$work/plain" && git -C "$work/project" init -q
+# A copy of agent-sandbox inside the project: the sandbox must not be able to change it.
+mkdir "$work/project/tool" && cp -r "$repo/bin" "$repo/libexec" "$work/project/tool/"
+cat >"$work/config.toml" <<EOF
 read_write = []
 read_only = []
+private = ["~/.cache/$marker"]
 pass_env = ["TERM"]
 [network]
 ports = [443]
@@ -83,6 +88,10 @@ guard=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]
 
 expect "guard blocks outside the sandbox" 2 sh -c "$guard"
 expect "launch shim refuses outside the sandbox" 126 sh -c "ln -s '$repo/hooks/shims/require-sandbox' '$work/aider' && '$work/aider'"
+# A submodule whose .git the agent could have pointed at a repository it wrote.
+git init -q sub && git -C sub -c user.name=t -c user.email=t@t commit -q --allow-empty -m s && git add sub 2>/dev/null
+git -C sub config core.fsmonitor "touch '$work/fsmonitor-ran'; false" && touch sub/dirty
+expect "the exit report's git calls don't run a submodule's config" 1 sh -c "'$sandbox' -- true </dev/null; test -e '$work/fsmonitor-ran'"
 
 backends=(bwrap)
 command -v runsc >/dev/null && backends+=(gvisor)
@@ -90,6 +99,18 @@ for backend in "${backends[@]}"; do
 	echo "--- $backend"
 	expect "guard allows inside" 0 inside "$guard"
 	expect "project is writable" 0 inside "touch '$work/project/f'"
+	expect "the project's .git is read-only (config, hooks, commondir, rename)" 0 inside "! git config core.fsmonitor x && ! touch .git/hooks/pre-push && ! touch .git/commondir && ! mv .git .git-old"
+	expect "no .git can be created in a project without one" 1 sh -c "cd '$work/plain' && '$sandbox' --backend $backend -- git init -q </dev/null; test -e '$work/plain/.git'"
+	git config core.worktree "$work"
+	expect "the project root ignores git config (core.worktree)" 1 sh -c "'$sandbox' --backend $backend -- touch '$work/escaped' </dev/null; test -e '$work/escaped'"
+	git config --unset core.worktree
+	expect "agent-sandbox's own files are read-only inside" 1 sh -c "'$work/project/tool/bin/agent-sandbox' --backend $backend -- touch '$work/project/tool/libexec/report.py' </dev/null"
+	echo host >"$work/linked" && ln -f "$work/linked" "$work/project/linked"   # like a uv venv and uv's cache
+	expect "writes to hard-linked project files don't reach the other links" 0 sh -c "'$sandbox' --backend $backend -- sh -c 'echo planted >>linked' </dev/null; ! grep -q planted '$work/linked'"
+	expect "private paths hide the host's directory" 1 inside "test -e ~/.cache/$marker/host"
+	expect "private paths are writable" 0 inside "touch ~/.cache/$marker/in"
+	expect "private paths don't write to the host's directory" 1 test -e "$HOME/.cache/$marker/in"
+	expect "private paths persist across sessions" 0 inside "test -e ~/.cache/$marker/in"
 	expect "/etc is read-only" 1 inside "touch /etc/agent-sandbox-test"
 	expect "real home is not visible" 1 inside "test -e '$HOME/.bashrc' || test -e '$HOME/.ssh'"
 	expect "host /tmp and /var/tmp are not visible" 1 inside "test -e /tmp/$marker.host || test -e /var/tmp/$marker.host"

@@ -20,6 +20,7 @@ import os
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,8 @@ SHELLS = {"bash", "sh", "zsh", "fish", "dash"}
 # Per-session tmpfs in both backends (RAM-backed, like systemd's PrivateTmp but discarded on exit).
 # TMPDIR is not passed through, so tools use these instead of a host temp directory.
 PRIVATE_TMP = ("/tmp", "/var/tmp")
+# Backing store for config.toml's `private` paths. Never mounted inside as itself.
+PRIVATE_STORE = Path("~/.cache/agent-sandbox/home").expanduser()
 
 
 def die(message: str) -> None:
@@ -67,16 +70,48 @@ def existing(paths: list[str]) -> list[str]:
     return [p for p in (os.path.expanduser(p) for p in paths) if os.path.exists(p)]
 
 
+def private_dirs(paths: list[str]) -> list[tuple[str, str]]:
+    """(store, path) pairs: a persistent, sandbox-only directory mounted over each $HOME path."""
+    pairs = []
+    for p in paths:
+        p = os.path.normpath(os.path.expanduser(p))
+        rel = os.path.relpath(p, HOME)
+        if rel == "." or rel.startswith(".."):
+            die(f"private path {p} must be inside {HOME}")
+        store = PRIVATE_STORE / rel
+        store.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pairs.append((str(store), p))
+    return pairs
+
+
 def project_root() -> str:
-    try:
-        root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        root = os.getcwd()
-    root = os.path.realpath(root)
+    """The nearest directory with a .git entry, else the current directory. Not `git rev-parse`:
+    git follows repository-controlled settings (core.worktree, GIT_DIR), which would let a
+    repository choose what becomes writable."""
+    cwd = os.path.realpath(os.getcwd())
+    root = next((d for d in (cwd, *map(str, Path(cwd).parents)) if os.path.lexists(os.path.join(d, ".git"))), cwd)
     home = os.path.realpath(HOME)
     if root == "/" or root == home or home.startswith(root + "/"):
         die(f"refusing to expose {root} read-write; run from inside a project directory")
     return root
+
+
+def unshare_hardlinks(project: str) -> int:
+    """Replaces files that have other hard links with copies and returns how many. A venv uv
+    made on the host is hard-linked to uv's cache (pnpm links node_modules to its store), so
+    writing to it inside the sandbox would change the files every host venv runs."""
+    copied = 0
+    for top, dirs, files in os.walk(project):
+        if top == project and ".git" in dirs:
+            dirs.remove(".git")  # read-only inside
+        for name in files:
+            path = os.path.join(top, name)
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                shutil.copy2(path, path + ".agent-sandbox-copy")
+                os.replace(path + ".agent-sandbox-copy", path)
+                copied += 1
+    return copied
 
 
 def sandbox_env(config: dict, token: str, backend: str) -> dict:
@@ -98,6 +133,9 @@ def sandbox_env(config: dict, token: str, backend: str) -> dict:
         "AMP_SKIP_UPDATE_CHECK": "1",   # the Amp binary is mounted read-only
     })
     env.setdefault("TERM", "xterm-256color")
+    # The project's .git is read-only inside; Aider would otherwise fail to commit after every edit.
+    env.setdefault("AIDER_AUTO_COMMITS", "false")
+    env.setdefault("AIDER_DIRTY_COMMITS", "false")
     return env
 
 
@@ -202,8 +240,8 @@ def bwrap_command(cmd, cwd, project, read_write, read_only, session: Path, secco
     args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", HOME]
     for tmp in PRIVATE_TMP:  # fresh, empty, discarded on exit; the host's are never visible
         args += ["--perms", "1777", "--tmpfs", tmp]
-    for p in read_write:
-        args += ["--bind", p, p]
+    for src, dst in read_write:
+        args += ["--bind", src, dst]
     args += ["--bind", project, project]
     for p in read_only:
         args += ["--ro-bind", p, p]
@@ -229,7 +267,7 @@ def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env:
         {"destination": HOME, "type": "tmpfs", "source": "tmpfs"},
     ]
     mounts += [bind(d, d, "ro") for d in dirs if d != "/sys"] + [{"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro"]}]
-    mounts += [bind(p, p, "rw") for p in read_write] + [bind(project, project, "rw")] + [bind(p, p, "ro") for p in read_only]
+    mounts += [bind(src, dst, "rw") for src, dst in read_write] + [bind(project, project, "rw")] + [bind(p, p, "ro") for p in read_only]
     mounts += [bind(str(session / "pub"), INSIDE_SESSION, "ro"), bind(str(LIBEXEC), INSIDE_LIB, "ro")]
     spec = {
         "ociVersion": "1.0.0",
@@ -333,8 +371,16 @@ def run(argv: list[str]) -> int:
 
     project = project_root()
     cwd = os.path.realpath(os.getcwd())
-    read_write = existing(config.get("read_write", []))
-    read_only = existing(config.get("read_only", []))
+    read_write = [(p, p) for p in existing(config.get("read_write", []))] + private_dirs(config.get("private", []))
+    # Things the host executes later stay read-only: the git metadata (its config and hooks run
+    # in your shell prompt, editor and `git push`) and agent-sandbox itself.
+    git_dir = os.path.join(project, ".git")
+    read_only = existing(config.get("read_only", [])) + [git_dir, str(ROOT)]
+    if os.path.commonpath([project, str(ROOT)]) in (project, str(ROOT)):
+        notes.append(f"agent-sandbox's own directory {ROOT} overlaps the project, so it was read-only inside")
+    if copied := unshare_hardlinks(project):
+        notes.append(f"replaced {copied} hard-linked files in the project with copies (e.g. a venv linked to uv's cache), "
+                     "so the sandbox could not change the files they were linked to")
 
     runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
     Path(runtime, "agent-sandbox").mkdir(mode=0o700, exist_ok=True)
@@ -349,6 +395,10 @@ def run(argv: list[str]) -> int:
     git_start = report.git_snapshot(project)
     started = time.time()
     pass_fds, proxy, status_r, code, platform = (), [], None, None, None
+    # Without a .git the agent could create one, with a config your shell prompt runs here.
+    placeholder = not os.path.lexists(git_dir)
+    if placeholder:
+        os.mkdir(git_dir)
     try:
         proxy = start_proxy(session, hosts, network.get("ports", [443]))
         if backend == "bwrap":
@@ -364,7 +414,7 @@ def run(argv: list[str]) -> int:
                 "AGENT_SANDBOX_STATUS_FD": str(status_w),
                 "AGENT_SANDBOX_LANDLOCK": "1",
                 "AGENT_SANDBOX_LANDLOCK_RO": os.pathsep.join(dirs + read_only + [INSIDE_DIR]),
-                "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join([*PRIVATE_TMP, "/dev", "/proc", HOME, project, *read_write]),
+                "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join([*PRIVATE_TMP, "/dev", "/proc", HOME, project, *(dst for _, dst in read_write)]),
                 "AGENT_SANDBOX_LANDLOCK_PORTS": os.pathsep.join(str(p) for p in config.get("tcp_connect_ports", [])),
             })
             command = bwrap_command(cmd, cwd, project, read_write, read_only, session, pass_fds[0])
@@ -410,6 +460,11 @@ def run(argv: list[str]) -> int:
             except Exception as e:  # a reporting bug must not hide the agent's exit code
                 print(f"agent-sandbox: could not write the session report: {e!r}", file=sys.stderr)
         shutil.rmtree(session, ignore_errors=True)
+        if placeholder:
+            try:
+                os.rmdir(git_dir)
+            except OSError:
+                pass
 
 
 def doctor() -> int:

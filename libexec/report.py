@@ -27,7 +27,9 @@ def _git(project: str, *args: str, stdin: str | None = None) -> str:
 
 
 def _dirty(project: str) -> list[str]:
-    out = _git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+    # Not into submodules: the agent can repoint a submodule's .git file at a repository it
+    # wrote, and git would run that repository's config (core.fsmonitor) here, on the host.
+    out = _git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all")
     return [entry[3:] for entry in out.split("\0") if entry]
 
 

@@ -10,7 +10,8 @@ backend = "bwrap"
 gvisor_platform = "auto"
 
 # Inside the sandbox $HOME is an empty tmpfs; only the paths below are mounted into it.
-# The project (git root of the current directory) is always mounted read-write.
+# The project (the nearest directory above the current one that has a .git) is always mounted
+# read-write, except its .git, which is read-only: git runs a repository's config and hooks.
 
 # Read-write: agent state, caches and logs.
 read_write = [
@@ -19,6 +20,13 @@ read_write = [
   "~/.cache/amp",         # Amp logs and caches
   "~/.aider",             # Aider caches and history
   "~/.openhands",         # OpenHands settings and conversations
+]
+
+# Sandbox-only: the sandbox gets its own persistent directory at each of these paths, kept in
+# ~/.cache/agent-sandbox/home. Use it for package caches; never put them in read_write. Host
+# package managers run code straight from their caches (uv hardlinks cached files into your
+# venvs, npx runs ~/.npm/_npx), so a shared cache lets the agent plant code the host runs.
+private = [
   "~/.cache/uv",          # uv package cache
   "~/.npm",               # npm cache
 ]
