@@ -19,7 +19,9 @@ mkdir "$work/fakebin" && for tool in bwrap runsc socat squid git python3; do
 done
 # A copy of agent-sandbox inside the project: the sandbox must not be able to change it.
 mkdir "$work/project/tool" && cp -r "$repo/bin" "$repo/libexec" "$work/project/tool/"
+mkdir "$work/elsewhere" && git -C "$work/elsewhere" init -q   # a repository outside projects
 cat >"$work/config.toml" <<EOF
+projects = ["$work/project"]
 read_write = []
 read_only = []
 private = ["~/.cache/$marker"]
@@ -98,6 +100,7 @@ guard=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]
 
 expect "guard blocks outside the sandbox" 2 sh -c "$guard"
 expect "refuses to start outside a git repository" 1 sh -c "cd '$work/plain' && '$sandbox' -- touch '$work/plain/f' </dev/null || test -e '$work/plain/f'"
+expect "refuses a repository outside the projects directories" 1 sh -c "cd '$work/elsewhere' && '$sandbox' -- touch '$work/elsewhere/f' </dev/null || test -e '$work/elsewhere/f'"
 expect "launch shim refuses outside the sandbox" 126 sh -c "ln -s '$repo/hooks/shims/require-sandbox' '$work/aider' && '$work/aider'"
 # A submodule whose .git the agent could have pointed at a repository it wrote.
 git init -q sub && git -C sub -c user.name=t -c user.email=t@t commit -q --allow-empty -m s && git add sub 2>/dev/null

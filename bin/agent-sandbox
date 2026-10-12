@@ -89,11 +89,13 @@ def private_dirs(paths: list[str]) -> list[tuple[str, str]]:
     return pairs
 
 
-def project_root() -> str:
+def project_root(projects: list[str]) -> str:
     """The nearest directory with a .git entry. Not `git rev-parse`: git follows
     repository-controlled settings (core.worktree, GIT_DIR), which would let a repository
     choose what becomes writable. Outside a git repository the launcher refuses, so starting
-    it from an arbitrary directory (~/.ssh, ~/.config) never makes that directory writable."""
+    it from an arbitrary directory (~/.ssh, ~/.config) never makes that directory writable.
+    The root must also be inside one of the configured `projects` directories, which rules
+    out repositories in places like ~/.config (a dotfiles repository)."""
     cwd = os.path.realpath(os.getcwd())
     root = next((d for d in (cwd, *map(str, Path(cwd).parents)) if os.path.lexists(os.path.join(d, ".git"))), None)
     if root is None:
@@ -102,6 +104,14 @@ def project_root() -> str:
     home = os.path.realpath(HOME)
     if root == "/" or root == home or home.startswith(root + "/"):
         die(f"refusing to expose {root} read-write; run from inside a project directory")
+    allowed = [os.path.realpath(os.path.expanduser(p)) for p in projects]
+    for parent in allowed:
+        if parent == home or home.startswith(parent + "/"):
+            die(f"projects entry {parent} contains your home directory; list the directories that hold your projects, e.g. ~/src")
+    if not any(root == parent or root.startswith(parent + "/") for parent in allowed):
+        listed = ", ".join(allowed) or "none"
+        die(f"{root} is not inside a projects directory (listed: {listed}); move it there or add its parent "
+            f"to projects in {USER_CONFIG}")
     return root
 
 
@@ -376,7 +386,7 @@ def run(argv: list[str]) -> int:
     if agent not in SHELLS and agent not in network.get("agents", {}):
         notes.append(f"no [network.agents] entry for {agent!r}; only [network].allow was reachable")
 
-    project = project_root()
+    project = project_root(config.get("projects", []))
     cwd = os.path.realpath(os.getcwd())
     read_write = [(p, p) for p in existing(config.get("read_write", []))] + private_dirs(config.get("private", []))
     # Things the host executes later stay read-only: the git metadata (its config and hooks run

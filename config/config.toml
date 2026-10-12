@@ -14,6 +14,11 @@ gvisor_platform = "auto"
 # read-write, except its .git, which is read-only: git runs a repository's config and hooks.
 # Outside a git repository agent-sandbox refuses to start.
 
+# Directories that hold your projects. The project must be one of these or inside one of them;
+# anywhere else agent-sandbox refuses to start, so a repository in, say, ~/.config (dotfiles)
+# or ~/Downloads is never made writable. Your home directory itself is not accepted.
+projects = ["~/src"]
+
 # Read-write: agent state, caches and logs.
 read_write = [
   "~/.config/amp",        # Amp chmods this dir at startup; its sensitive files are pinned read-only below

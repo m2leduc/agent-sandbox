@@ -178,7 +178,10 @@ environment pass-through, and the allowlist (global and per agent). Use the
 - Only the project is writable: the nearest directory above the current one that has a
   `.git`. Outside a git repository the launcher refuses to start (run `git init` first), so
   starting it from an arbitrary directory such as `~/.ssh` never makes that directory
-  writable. The launcher finds the root by looking for `.git` itself, not by asking git,
+  writable. The repository must also be one of the `projects` directories in
+  `config.toml` (default `~/src`) or inside one, which rules out repositories in places
+  like `~/.config` (a dotfiles repository) or `~/Downloads`. Your home directory itself
+  can't be listed. The launcher finds the root by looking for `.git` itself, not by asking git,
   because git follows repository settings such as `core.worktree` that the agent could
   have changed. `$HOME` is an empty tmpfs plus
   the listed paths. `/tmp` and `/var/tmp` are fresh per-session tmpfs mounts (mode 1777,
@@ -300,9 +303,10 @@ when host-kernel isolation matters more than speed.
   submodules. To close these on the host, set `git config --global diff.ignoreSubmodules all`
   and `git config --global safe.bareRepository explicit`, and treat new nested `.git`
   directories as you would an untrusted clone.
-- Configs installed before `private` existed still list `~/.cache/uv` and `~/.npm` under
-  `read_write`. `install.sh` keeps your edited config and writes the new one to
-  `config.toml.new`; move those two entries to `private`.
+- Configs installed before `private` and `projects` existed still list `~/.cache/uv` and
+  `~/.npm` under `read_write`, and have no `projects` list, so the launcher refuses every
+  directory. `install.sh` keeps your edited config and writes the new one to
+  `config.toml.new`; move those two entries to `private` and add `projects`.
 - Allowlisted hosts are still exfiltration channels (for example `raw.githubusercontent.com`).
   The agent can also read the credentials it needs to run.
 - Squid checks the `CONNECT` hostname, not the TLS SNI or the HTTP `Host` header inside
