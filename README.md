@@ -79,6 +79,16 @@ Denied: nested namespaces and mounts (`unshare`, `setns`, `clone` with `CLONE_NE
 channel WSL2 uses to reach Windows, which network namespaces don't isolate. `strace` and
 `gdb` don't work inside.
 
+**No Unix sockets for the agent.** `sandbox_init.py` starts the proxy bridge, which needs
+a Unix socket, and then loads a second filter (in both backends) that denies
+`socket(AF_UNIX)` to the agent and everything it starts. A host socket that happens to be
+in a mounted path is otherwise reachable: `connect()` on a Unix socket ignores read-only
+mounts, and gVisor's `--host-uds=open`, needed for the proxy socket, forwards to the host.
+`socketpair()` is still allowed. Its sockets are anonymous and can't reach anything, and
+Node, Bun and Python use it for child-process pipes. Tools that listen on or connect to a
+named Unix socket inside the sandbox, such as a local PostgreSQL socket, a Docker client,
+or Python's `multiprocessing.Manager`, fail with `EPERM`; use TCP on a loopback port instead.
+
 ## Egress proxy
 
 The proxy is stock software, not custom code:
@@ -125,8 +135,11 @@ tests/smoke.sh        # verifies every boundary on this machine
 ```
 
 The launcher runs on the system `/usr/bin/python3` (3.11+, for `tomllib`) so it sees
-`python3-seccomp`. Keep projects on the Linux filesystem (`~/src/...`),
-not `/mnt/c`.
+`python3-seccomp`. Every tool it runs (`bwrap`, `runsc`, `squid`, `socat`, `git`) is
+looked up only in `/usr/sbin:/usr/bin:/sbin:/bin`, never on `PATH`, so a directory added
+to `PATH` (by a shell rc file, a version manager, or a project's tooling) can't substitute
+one. Install them from apt; a `runsc` copied to `/usr/local/bin` is not found. Keep
+projects on the Linux filesystem (`~/src/...`), not `/mnt/c`.
 
 ## Guards: blocking tool calls when you forgot the sandbox
 

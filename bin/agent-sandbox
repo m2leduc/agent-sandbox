@@ -33,7 +33,7 @@ LIBEXEC = ROOT / "libexec"
 sys.path.insert(0, str(LIBEXEC))
 import report  # noqa: E402
 import seccomp_policy  # noqa: E402
-from sandbox_init import PROXY_PORT, landlock_abi  # noqa: E402
+from sandbox_init import PROXY_PORT, SYSTEM_PATH, landlock_abi  # noqa: E402
 
 USER_CONFIG = Path(os.environ.get("AGENT_SANDBOX_CONFIG", "~/.config/agent-sandbox/config.toml")).expanduser()
 INSIDE_DIR = "/run/agent-sandbox"
@@ -50,6 +50,11 @@ PRIVATE_STORE = Path("~/.cache/agent-sandbox/home").expanduser()
 
 def die(message: str) -> None:
     sys.exit(f"agent-sandbox: {message}")
+
+
+def system_tool(name: str) -> str | None:
+    """Absolute path of a tool in the OS directories (SYSTEM_PATH). PATH is never searched."""
+    return shutil.which(name, path=SYSTEM_PATH)
 
 
 def inside_sandbox() -> bool:
@@ -182,7 +187,7 @@ http_access deny all
 def start_proxy(session: Path, hosts: list[str], ports: list[int]) -> list[subprocess.Popen]:
     """Squid (CONNECT allowlist) on a private loopback port, exposed to the sandbox only via a
     Unix socket that socat forwards to it."""
-    squid = shutil.which("squid") or "/usr/sbin/squid"
+    squid = system_tool("squid")
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -203,7 +208,7 @@ def start_proxy(session: Path, hosts: list[str], ports: list[int]) -> list[subpr
     if procs[0].poll() is not None:
         die(f"squid failed to start:\n{(session / 'proxy.err').read_text()}{_tail(session / 'cache.log')}")
     sock = session / "pub" / "proxy.sock"
-    procs.append(subprocess.Popen(["socat", f"UNIX-LISTEN:{sock},fork,mode=600", f"TCP:127.0.0.1:{port}"],
+    procs.append(subprocess.Popen([system_tool("socat"), f"UNIX-LISTEN:{sock},fork,mode=600", f"TCP:127.0.0.1:{port}"],
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True))
     for _ in range(100):
         if sock.exists():
@@ -232,7 +237,7 @@ def system_dirs() -> tuple[list[tuple[str, str]], list[str]]:
 
 def bwrap_command(cmd, cwd, project, read_write, read_only, session: Path, seccomp_fd: int) -> list[str]:
     links, dirs = system_dirs()
-    args = ["bwrap", "--die-with-parent", "--unshare-all", "--hostname", "agent-sandbox", "--seccomp", str(seccomp_fd)]
+    args = [system_tool("bwrap"), "--die-with-parent", "--unshare-all", "--hostname", "agent-sandbox", "--seccomp", str(seccomp_fd)]
     for d in dirs:
         args += ["--ro-bind", d, d]
     for target, name in links:
@@ -289,7 +294,7 @@ def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env:
     }
     (bundle / "config.json").write_text(json.dumps(spec, indent=1))
     return [
-        "runsc", "--rootless", "--network=none", "--host-uds=open", "--oci-seccomp", "--ignore-cgroups", f"--platform={platform}",
+        system_tool("runsc"), "--rootless", "--network=none", "--host-uds=open", "--oci-seccomp", "--ignore-cgroups", f"--platform={platform}",
         # Sandbox crashes surface only as "urpc ... EOF"; the cause is in these logs.
         f"--debug-log={session / 'runsc-logs'}/", f"--panic-log={session / 'runsc-logs' / 'panic.log'}",
         *(["--debug", "--strace"] if verbose else []),
@@ -354,11 +359,9 @@ def run(argv: list[str]) -> int:
     backend = backend or config.get("backend", "bwrap")
     if backend not in ("bwrap", "gvisor"):
         die(f"unknown backend {backend!r}")
-    for tool in ("bwrap" if backend == "bwrap" else "runsc", "socat"):
-        if not shutil.which(tool):
-            die(f"{tool} is not installed (see README)")
-    if not (shutil.which("squid") or os.path.exists("/usr/sbin/squid")):
-        die("squid is not installed (see README)")
+    for tool in ("bwrap" if backend == "bwrap" else "runsc", "socat", "squid"):
+        if not system_tool(tool):
+            die(f"{tool} is not installed in {SYSTEM_PATH} (see README); PATH is not searched")
 
     cmd = argv or [os.environ.get("SHELL", "/bin/bash")]
     agent = os.path.basename(cmd[0])
@@ -401,11 +404,14 @@ def run(argv: list[str]) -> int:
         os.mkdir(git_dir)
     try:
         proxy = start_proxy(session, hosts, network.get("ports", [443]))
-        if backend == "bwrap":
-            try:
+        try:
+            seccomp_policy.compile_bpf(str(session / "pub" / "agent-seccomp.bpf"), agent=True)
+            if backend == "bwrap":
                 seccomp_policy.compile_bpf(str(session / "seccomp.bpf"))
-            except ImportError:
-                die("python3-seccomp is not installed: sudo apt install python3-seccomp")
+        except ImportError:
+            die("python3-seccomp is not installed: sudo apt install python3-seccomp")
+        env["AGENT_SANDBOX_AGENT_SECCOMP"] = f"{INSIDE_SESSION}/agent-seccomp.bpf"
+        if backend == "bwrap":
             # sandbox_init reports Landlock's status on this pipe and closes it before the agent starts.
             status_r, status_w = os.pipe()
             pass_fds = (os.open(session / "seccomp.bpf", os.O_RDONLY), status_w)
@@ -453,7 +459,7 @@ def run(argv: list[str]) -> int:
                 r = report.build(
                     agent=agent, command=cmd, backend=backend, platform=platform, project=project, started=started,
                     exit_code=128 - code if code < 0 else code, allow=hosts, ports=network.get("ports", [443]),
-                    isolation={"landlock": landlock, "seccomp": "libseccomp BPF via bwrap" if backend == "bwrap" else "OCI profile in the gVisor Sentry"},
+                    isolation={"landlock": landlock, "seccomp": ("libseccomp BPF via bwrap" if backend == "bwrap" else "OCI profile in the gVisor Sentry") + "; no Unix sockets for the agent"},
                     config_path=USER_CONFIG, access_log=session / "access.log", git_start=git_start, notes=notes)
                 path = report.save(r, session / "access.log")
                 print("\n".join(report.summary(r, path)), file=sys.stderr)
@@ -476,12 +482,12 @@ def doctor() -> int:
     row("python", sys.version_info >= (3, 11), sys.version.split()[0])
     abi = landlock_abi()
     row("landlock", abi >= 2, f"ABI {abi}" + ("" if abi >= 4 else "  (no TCP port rules; needs Linux >= 6.7)") if abi else "unavailable")
-    bwrap = shutil.which("bwrap")
+    bwrap = system_tool("bwrap")
     if bwrap:
         probe = subprocess.run([bwrap, "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True, text=True)
         row("bubblewrap", probe.returncode == 0, bwrap if probe.returncode == 0 else probe.stderr.strip())
     else:
-        row("bubblewrap", False, "not installed: sudo apt install bubblewrap")
+        row("bubblewrap", False, f"not in {SYSTEM_PATH}: sudo apt install bubblewrap")
     restrict = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
     if restrict.exists() and restrict.read_text().strip() == "1":
         print("    note: AppArmor restricts unprivileged user namespaces; Ubuntu's bwrap profile allows bwrap")
@@ -490,10 +496,10 @@ def doctor() -> int:
         row("libseccomp (python)", True, seccomp.__file__)
     except ImportError:
         row("libseccomp (python)", False, "sudo apt install python3-seccomp")
-    squid = shutil.which("squid") or ("/usr/sbin/squid" if os.path.exists("/usr/sbin/squid") else None)
-    row("squid", bool(squid), subprocess.run([squid, "-v"], capture_output=True, text=True).stdout.splitlines()[0] if squid else "sudo apt install squid")
-    row("socat", bool(shutil.which("socat")), shutil.which("socat") or "sudo apt install socat")
-    runsc = shutil.which("runsc")
+    squid = system_tool("squid")
+    row("squid", bool(squid), subprocess.run([squid, "-v"], capture_output=True, text=True).stdout.splitlines()[0] if squid else f"not in {SYSTEM_PATH}: sudo apt install squid")
+    row("socat", bool(system_tool("socat")), system_tool("socat") or f"not in {SYSTEM_PATH}: sudo apt install socat")
+    runsc = system_tool("runsc")
     if runsc:
         version = subprocess.run([runsc, "--version"], capture_output=True, text=True).stdout.splitlines()[0]
         row("gvisor (runsc)", True, version)
@@ -502,7 +508,7 @@ def doctor() -> int:
         else:
             row("gvisor platform", True, "ptrace (auto): seccomp user-notify is taken (WSL2 init), so systrap would crash")
     else:
-        row("gvisor (runsc)", False, "not installed (optional; see README)")
+        row("gvisor (runsc)", False, f"not in {SYSTEM_PATH} (optional; install it with apt, see README)")
     interop = Path("/proc/sys/fs/binfmt_misc/WSLInterop")
     if interop.exists():
         enabled = interop.read_text().startswith("enabled")

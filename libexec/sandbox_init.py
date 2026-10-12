@@ -6,7 +6,10 @@
 2. Starts socat 127.0.0.1:3128 -> /run/agent-sandbox/session/proxy.sock so
    HTTP(S)_PROXY-aware tools reach the host's Squid allowlist proxy. The sandbox has no
    other network route.
-3. Execs the requested command (or supervises it when running as PID 1 under gVisor,
+3. Loads a second seccomp filter that only the agent and its descendants get: no Unix
+   sockets, so no host socket mounted into the sandbox can be reached. The bridge above,
+   started before it, is the only process that can open one.
+4. Execs the requested command (or supervises it when running as PID 1 under gVisor,
    because PID 1 ignores Ctrl-C by default).
 """
 
@@ -21,6 +24,9 @@ import sys
 import time
 
 SESSION_DIR = "/run/agent-sandbox/session"
+# Tools agent-sandbox runs are looked up here only, never on PATH, which the user's shell
+# setup or a project's tooling may have extended with directories an agent could write to.
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 PROXY_SOCKET = f"{SESSION_DIR}/proxy.sock"
 PROXY_PORT = 3128
 
@@ -33,7 +39,7 @@ FS_MAKE_CHAR, FS_MAKE_BLOCK = 1 << 6, 1 << 11
 FS_TRUNCATE, FS_IOCTL_DEV = 1 << 14, 1 << 15
 NET_CONNECT_TCP = 1 << 1
 SCOPE_ABSTRACT_UNIX_SOCKET, SCOPE_SIGNAL = 1 << 0, 1 << 1
-PR_SET_NO_NEW_PRIVS = 38
+PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 38, 22, 2
 
 READ_EXEC = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR
 FILE_RIGHTS = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV
@@ -50,6 +56,10 @@ class PathBeneathAttr(ctypes.Structure):
 
 class NetPortAttr(ctypes.Structure):
     _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -110,6 +120,17 @@ def apply_landlock(read_only: list[str], read_write: list[str], tcp_ports: list[
     return f"Landlock ABI {abi} enforced; {net}; IPC scoping {'on' if abi >= 6 else 'off (ABI < 6)'}"
 
 
+def load_seccomp(path: str) -> None:
+    """Adds a BPF filter (compiled on the host by seccomp_policy) to this process and its
+    future children. Filters stack: the bwrap/OCI policy stays in force."""
+    with open(path, "rb") as f:
+        bpf = f.read()
+    program = ctypes.create_string_buffer(bpf, len(bpf))
+    prog = SockFprog(len(bpf) // 8, ctypes.addressof(program))
+    _check(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "prctl(NO_NEW_PRIVS)")
+    _check(libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(prog), 0, 0), "prctl(PR_SET_SECCOMP)")
+
+
 def start_bridge() -> None:
     """socat 127.0.0.1:3128 -> proxy.sock (the host's Squid). Double-forked so it is reparented
     to the sandbox's init instead of becoming a stray child of the agent."""
@@ -120,7 +141,7 @@ def start_bridge() -> None:
             devnull = os.open(os.devnull, os.O_RDWR)
             for fd in (0, 1, 2):
                 os.dup2(devnull, fd)
-            os.execvp("socat", ["socat", f"TCP-LISTEN:{PROXY_PORT},bind=127.0.0.1,reuseaddr,fork", f"UNIX-CONNECT:{PROXY_SOCKET}"])
+            os.execv(shutil.which("socat", path=SYSTEM_PATH), ["socat", f"TCP-LISTEN:{PROXY_PORT},bind=127.0.0.1,reuseaddr,fork", f"UNIX-CONNECT:{PROXY_SOCKET}"])
         os._exit(0)
     os.wait()
     for _ in range(200):  # don't exec the agent before the bridge accepts connections
@@ -169,6 +190,10 @@ def main() -> None:
     if not shutil.which(argv[0]):
         sys.exit(f"agent-sandbox: command not found inside the sandbox: {argv[0]} (is its directory listed in read_only?)")
     start_bridge()
+    try:
+        load_seccomp(os.environ.pop("AGENT_SANDBOX_AGENT_SECCOMP"))
+    except (KeyError, OSError) as e:  # fail closed: never start the agent without it
+        sys.exit(f"agent-sandbox: could not load the agent's seccomp filter: {e!r}")
     if os.getpid() == 1:
         run_as_pid1(argv)
     os.execvp(argv[0], argv)

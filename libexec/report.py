@@ -7,10 +7,15 @@ report is saved under $XDG_STATE_HOME/agent-sandbox/reports, which is not mounte
 
 import json
 import shlex
+import shutil
 import os
 import subprocess
 import time
 from pathlib import Path
+
+from sandbox_init import SYSTEM_PATH
+
+GIT = shutil.which("git", path=SYSTEM_PATH) or "/usr/bin/git"  # never a git found on PATH
 
 REPORTS = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "agent-sandbox" / "reports"
 
@@ -23,7 +28,7 @@ def host_allowed(host: str, patterns: list[str]) -> bool:
 # ---------------------------------------------------------------- project changes (git)
 
 def _git(project: str, *args: str, stdin: str | None = None) -> str:
-    return subprocess.run(["git", "-C", project, *args], input=stdin, capture_output=True, text=True).stdout
+    return subprocess.run([GIT, "-C", project, *args], input=stdin, capture_output=True, text=True).stdout
 
 
 def _dirty(project: str) -> list[str]:
@@ -41,7 +46,7 @@ def _hashes(project: str, paths: list[str]) -> dict[str, str | None]:
 
 
 def git_snapshot(project: str) -> dict | None:
-    if subprocess.run(["git", "-C", project, "rev-parse", "--git-dir"], capture_output=True).returncode:
+    if subprocess.run([GIT, "-C", project, "rev-parse", "--git-dir"], capture_output=True).returncode:
         return None
     head = _git(project, "rev-parse", "-q", "--verify", "HEAD").strip() or None
     return {"head": head, "dirty": _hashes(project, _dirty(project))}

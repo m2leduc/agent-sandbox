@@ -40,5 +40,7 @@ can read it, you are on the user's own machine, not in a cloud sandbox.
   intended. Put the files inside the project, or ask the user.
 - Under the gVisor backend you appear as `root`. This root has no privileges on the host,
   so do not take it as permission to change system configuration.
+- Unix domain sockets cannot be created (`socket(AF_UNIX)` fails with EPERM); pipes and
+  `socketpair()` work. Configure tools and dev servers to use TCP on loopback instead.
 - Dev servers you start listen only inside the sandbox. On recent kernels, Landlock lets
   you connect only to loopback ports the user allowed (`tcp_connect_ports`).

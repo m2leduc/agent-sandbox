@@ -13,6 +13,10 @@ trap 'rm -rf "$work" /tmp/$marker.* /var/tmp/$marker.* "$HOME/.cache/$marker" "$
 touch "/tmp/$marker.host" "/var/tmp/$marker.host"
 mkdir -p "$HOME/.cache/$marker" && touch "$HOME/.cache/$marker/host"
 mkdir "$work/project" "$work/plain" && git -C "$work/project" init -q
+# Look-alikes of every tool agent-sandbox runs, first on PATH: none of them may run.
+mkdir "$work/fakebin" && for tool in bwrap runsc socat squid git python3; do
+	printf '#!/bin/sh\ntouch "%s/fake-ran"\nexit 1\n' "$work" >"$work/fakebin/$tool" && chmod +x "$work/fakebin/$tool"
+done
 # A copy of agent-sandbox inside the project: the sandbox must not be able to change it.
 mkdir "$work/project/tool" && cp -r "$repo/bin" "$repo/libexec" "$work/project/tool/"
 cat >"$work/config.toml" <<EOF
@@ -47,6 +51,12 @@ elif check == "vsock":  # gVisor reports every seccomp denial as EPERM
         ok = False
     except OSError as e:
         ok = e.errno in (errno.EAFNOSUPPORT, errno.EPERM)
+elif check == "unix":  # the agent may not create Unix sockets (host sockets in mounted paths)
+    ok = failed_with(libc.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0), errno.EPERM)
+elif check == "socketpair":  # but anonymous pairs still work (Node/Bun/Python child-process pipes)
+    a, b = socket.socketpair()
+    a.send(b"x")
+    ok = b.recv(1) == b"x"
 elif check == "tunnel_abort":  # the server drops a tunnel while we are still writing
     s = socket.create_connection(("127.0.0.1", 3128))
     s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
@@ -99,6 +109,7 @@ for backend in "${backends[@]}"; do
 	echo "--- $backend"
 	expect "guard allows inside" 0 inside "$guard"
 	expect "project is writable" 0 inside "touch '$work/project/f'"
+	expect "PATH can't replace agent-sandbox's tools" 1 sh -c "PATH='$work/fakebin':\$PATH '$sandbox' --backend $backend -- true </dev/null; test -e '$work/fake-ran'"
 	expect "the project's .git is read-only (config, hooks, commondir, rename)" 0 inside "! git config core.fsmonitor x && ! touch .git/hooks/pre-push && ! touch .git/commondir && ! mv .git .git-old"
 	expect "no .git can be created in a project without one" 1 sh -c "cd '$work/plain' && '$sandbox' --backend $backend -- git init -q </dev/null; test -e '$work/plain/.git'"
 	git config core.worktree "$work"
@@ -127,10 +138,11 @@ for backend in "${backends[@]}"; do
 	expect "nothing reaches the terminal before the agent's output" 0 sh -c "'$sandbox' --backend $backend -- python3 -c 'print(\"FIRST\")' 2>&1 </dev/null | head -1 | grep -qx FIRST"
 	expect "exit report lists the blocked host" 0 sh -c "'$sandbox' --backend $backend -- curl -s -o /dev/null https://pypi.org 2>&1 </dev/null | grep -q 'blocked: pypi.org:443' && grep -q pypi.org \"\$(ls -t '$work'/state/agent-sandbox/reports/*.md | head -1)\""
 	expect "proxy relay errors stay off the agent's terminal" 1 sh -c "'$sandbox' --backend $backend -- python3 .probe.py tunnel_abort 2>&1 </dev/null | grep socat"
-	for probe in userns io_uring ptrace vsock x32; do
+	for probe in userns io_uring ptrace vsock x32 unix; do
 		expect "seccomp: $probe denied" 0 inside "python3 .probe.py $probe"
 	done
 	expect "seccomp: threads still work" 0 inside "python3 .probe.py threads"
+	expect "seccomp: socketpair still works" 0 inside "python3 .probe.py socketpair"
 	expect "seccomp: TIOCSTI denied (on a real tty)" 0 script -qec "$sandbox --backend $backend -- python3 .probe.py tiocsti" /dev/null
 	if [ "$backend" = bwrap ]; then
 		expect "Landlock blocks writes the mounts allow" 1 inside "touch /run/landlock-test"

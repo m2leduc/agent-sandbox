@@ -50,19 +50,28 @@ ALLOWED_FAMILIES = {1, 2, 10, 16}
 DENIED_FAMILIES = [f for f in range(0, 64) if f not in ALLOWED_FAMILIES]
 CONDITIONAL += [("socket", EAFNOSUPPORT, [(0, U32, family)]) for family in DENIED_FAMILIES]
 
+# Second filter, loaded by sandbox_init for the agent only, after it has started the proxy
+# bridge (which needs a Unix socket): no socket(AF_UNIX), so no named or abstract Unix socket
+# can be connected to or bound, including host sockets that happen to be in a mounted path
+# (connect() ignores read-only mounts, and gVisor's --host-uds=open forwards to the host).
+# socketpair() stays allowed: its sockets are anonymous, and Node, Bun and Python use it for
+# child-process pipes.
+AGENT_CONDITIONAL = [("socket", EPERM, [(0, U32, 1)])]  # AF_UNIX (= AF_LOCAL)
 
-def compile_bpf(path: str) -> None:
-    """Writes a BPF program for `bwrap --seccomp FD`. Needs python3-seccomp."""
+
+def compile_bpf(path: str, agent: bool = False) -> None:
+    """Writes a BPF program: the main policy for `bwrap --seccomp FD`, or with agent=True the
+    agent-only filter sandbox_init loads in both backends. Needs python3-seccomp."""
     import seccomp
 
     f = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
     # Native architecture only: x32 and i386 syscalls get ENOSYS instead of evading the rules.
     f.set_attr(seccomp.Attr.ACT_BADARCH, seccomp.ERRNO(ENOSYS))
-    for name in DENY:
+    for name in [] if agent else DENY:
         _add(f, seccomp.ERRNO(EPERM), name)
-    for name in DENY_ENOSYS:
+    for name in [] if agent else DENY_ENOSYS:
         _add(f, seccomp.ERRNO(ENOSYS), name)
-    for name, err, conditions in CONDITIONAL:
+    for name, err, conditions in AGENT_CONDITIONAL if agent else CONDITIONAL:
         _add(f, seccomp.ERRNO(err), name, *(seccomp.Arg(i, seccomp.MASKED_EQ, mask, value) for i, mask, value in conditions))
     with open(path, "wb") as out:
         f.export_bpf(out)
