@@ -75,6 +75,37 @@ def existing(paths: list[str]) -> list[str]:
     return [p for p in (os.path.expanduser(p) for p in paths) if os.path.exists(p)]
 
 
+def configured_devices(config: dict, read_only: list[str]) -> list[str]:
+    """Exact device nodes only; device access must not override another path policy."""
+    devices = config.get("devices", [])
+    if not isinstance(devices, list) or any(not isinstance(p, str) for p in devices):
+        die("devices must be an array of absolute device paths")
+    if not devices:
+        return []
+    _, system_ro = system_dirs()
+    policies = [(key, p) for key in ("private", "read_only", "read_write") for p in config.get(key, [])]
+    policies += [("read_only", p) for p in system_ro + read_only + [INSIDE_DIR]]
+    for path in devices:
+        # No aliases: the source and destination must identify the same exact node, and
+        # policy comparisons must not be bypassed through a symlink. ':' separates the
+        # paths passed to sandbox_init's Landlock rules.
+        if (not os.path.isabs(path) or "\0" in path or os.pathsep in path
+                or os.path.realpath(path) != path):
+            die(f"device {path!r} must be an absolute, canonical path without symlinks or ':'")
+        try:
+            mode = os.stat(path).st_mode
+        except OSError as e:
+            die(f"device {path!r} is unavailable: {e.strerror}")
+        if not (stat.S_ISCHR(mode) or stat.S_ISBLK(mode)):
+            die(f"device {path!r} must be a character or block device, not a directory or regular file")
+        for key, entry in policies:
+            expanded = os.path.abspath(os.path.expanduser(entry))
+            for other in (expanded, os.path.realpath(expanded)):
+                if os.path.commonpath([path, other]) in (path, other):
+                    die(f"device {path!r} overlaps {key} path {entry!r}; keep devices separate from path policies")
+    return devices
+
+
 def private_dirs(paths: list[str]) -> list[tuple[str, str]]:
     """(store, path) pairs: a persistent, sandbox-only directory mounted over each $HOME path."""
     pairs = []
@@ -249,7 +280,7 @@ def system_dirs() -> tuple[list[tuple[str, str]], list[str]]:
     return links, dirs
 
 
-def bwrap_command(cmd, cwd, project, read_write, read_only, session: Path, seccomp_fd: int) -> list[str]:
+def bwrap_command(cmd, cwd, project, read_write, read_only, devices, session: Path, seccomp_fd: int) -> list[str]:
     links, dirs = system_dirs()
     args = [system_tool("bwrap"), "--die-with-parent", "--unshare-all", "--hostname", "agent-sandbox", "--seccomp", str(seccomp_fd)]
     for d in dirs:
@@ -262,6 +293,8 @@ def bwrap_command(cmd, cwd, project, read_write, read_only, session: Path, secco
     for src, dst in read_write:
         args += ["--bind", src, dst]
     args += ["--bind", project, project]
+    for path in devices:
+        args += ["--dev-bind", path, path]
     for p in read_only:
         args += ["--ro-bind", p, p]
     args += ["--ro-bind", str(session / "pub"), INSIDE_SESSION, "--ro-bind", str(LIBEXEC), INSIDE_LIB, "--chdir", cwd]
@@ -373,6 +406,8 @@ def run(argv: list[str]) -> int:
     backend = backend or config.get("backend", "bwrap")
     if backend not in ("bwrap", "gvisor"):
         die(f"unknown backend {backend!r}")
+    if config.get("devices", []) and backend != "bwrap":
+        die('devices are supported only with backend = "bwrap"')
     for tool in ("bwrap" if backend == "bwrap" else "runsc", "socat", "squid"):
         if not system_tool(tool):
             die(f"{tool} is not installed in {SYSTEM_PATH} (see README); PATH is not searched")
@@ -388,11 +423,12 @@ def run(argv: list[str]) -> int:
 
     project = project_root(config.get("projects", []))
     cwd = os.path.realpath(os.getcwd())
-    read_write = [(p, p) for p in existing(config.get("read_write", []))] + private_dirs(config.get("private", []))
     # Things the host executes later stay read-only: the git metadata (its config and hooks run
     # in your shell prompt, editor and `git push`) and agent-sandbox itself.
     git_dir = os.path.join(project, ".git")
     read_only = existing(config.get("read_only", [])) + [git_dir, str(ROOT)]
+    devices = configured_devices(config, read_only)
+    read_write = [(p, p) for p in existing(config.get("read_write", []))] + private_dirs(config.get("private", []))
     if os.path.commonpath([project, str(ROOT)]) in (project, str(ROOT)):
         notes.append(f"agent-sandbox's own directory {ROOT} overlaps the project, so it was read-only inside")
     if copied := unshare_hardlinks(project):
@@ -430,10 +466,10 @@ def run(argv: list[str]) -> int:
                 "AGENT_SANDBOX_STATUS_FD": str(status_w),
                 "AGENT_SANDBOX_LANDLOCK": "1",
                 "AGENT_SANDBOX_LANDLOCK_RO": os.pathsep.join(dirs + read_only + [INSIDE_DIR]),
-                "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join([*PRIVATE_TMP, "/dev", "/proc", HOME, project, *(dst for _, dst in read_write)]),
+                "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join([*PRIVATE_TMP, "/dev", "/proc", HOME, project, *(dst for _, dst in read_write), *devices]),
                 "AGENT_SANDBOX_LANDLOCK_PORTS": os.pathsep.join(str(p) for p in config.get("tcp_connect_ports", [])),
             })
-            command = bwrap_command(cmd, cwd, project, read_write, read_only, session, pass_fds[0])
+            command = bwrap_command(cmd, cwd, project, read_write, read_only, devices, session, pass_fds[0])
         else:
             platform = gvisor_platform(config)
             command = gvisor_command(cmd, cwd, project, read_write, read_only, session, env, platform, verbose)
