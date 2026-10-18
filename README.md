@@ -251,6 +251,34 @@ Not covered: the commands the agent ran, individual seccomp or Landlock denials 
 kernel only reports these to root-readable audit logs), changes to git-ignored files,
 and writes to the agent's own state directories.
 
+## Runner control socket warning
+
+An Amp runner started inside agent-sandbox may report:
+
+```text
+Could not open the control socket at ~/.local/share/amp/runner/<runner-id>.sock;
+amp runner dirs cannot reach this runner (Failed to listen at ...)
+```
+
+This is expected under the [Unix-socket restriction](#seccomp): the agent's seccomp filter
+denies `socket(AF_UNIX)` before it can bind or listen, even in a writable directory.
+Adding a `read_write` entry, changing permissions, or allowing a TCP port cannot fix that
+denial. This is unrelated to GPU device passthrough.
+
+The socket supports local `amp runner dirs add/remove/list` management. The warning
+alone does not mean the runner's remote connection or work in its starting directory
+failed. If you only need that project, leave the restriction in place. To work in another
+project, start a separate sandboxed runner from that allowed repository with a distinct
+runner ID. Amp's directory selection does not grant filesystem access: this sandbox
+still only makes its launch project and explicitly configured paths writable.
+
+There is no per-socket authorization option here. Removing the Unix-socket filter would
+also allow access to other reachable host sockets, not just the runner's control socket.
+A narrowly authorized exception would need additional enforcement: the current seccomp
+filter cannot inspect the pathname passed to `bind()` or `connect()`. Do not disable that
+boundary merely to silence the warning. See [Amp's runner documentation](https://ampcode.com/docs/cli/runners)
+for what the directory-management commands do.
+
 ## Troubleshooting gVisor
 
 When runsc crashes, it reports only `urpc method "containerManager.StartRoot" failed: EOF`.
