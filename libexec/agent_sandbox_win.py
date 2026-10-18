@@ -246,6 +246,8 @@ def run(argv: list[str]) -> int:
         die("already inside a sandbox session")
 
     config = load_config()
+    if config.get("devices", []):
+        die('devices are supported only with the Linux backend = "bwrap", not Windows MXC')
     wxc = wxc_exec(config)
     cmd = argv or [os.environ.get("COMSPEC", "cmd.exe")]
     agent = Path(cmd[0]).stem.lower()

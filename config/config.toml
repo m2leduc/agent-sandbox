@@ -1,9 +1,15 @@
 # agent-sandbox configuration. install.sh copies this to ~/.config/agent-sandbox/config.toml.
-# "~" expands to your home directory. Paths that do not exist are skipped.
+# "~" expands in filesystem path policies; missing read_only/read_write paths are skipped.
 
 # "bwrap"  = bubblewrap namespaces + Landlock (fast, default)
 # "gvisor" = gVisor runsc user-space kernel (stronger syscall isolation, slower file I/O)
 backend = "bwrap"
+# Optional host device access, bwrap only. Empty keeps the isolated /dev unchanged.
+# Example for WSL GPU access: devices = ["/dev/dxg"]
+# Entries must be existing character/block devices at absolute canonical paths (no symlinks,
+# "~", or ':'). Missing/invalid devices and overlaps with private/read_only/read_write fail.
+# This grants driver access, including ioctls; only opt in to devices you trust agents to use.
+devices = []
 # gVisor platform. "auto" uses systrap (gVisor's default) when the kernel allows it and ptrace
 # otherwise, e.g. on WSL2, whose init holds the seccomp user-notify listener systrap needs.
 # "kvm" needs /dev/kvm (WSL2: nestedVirtualization=true in .wslconfig, user in the kvm group).

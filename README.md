@@ -172,9 +172,12 @@ working *on* this repo don't load it. `install.sh` places it at:
 
 ## Configuration
 
-`~/.config/agent-sandbox/config.toml` holds the backend, read-only and read-write paths,
-environment pass-through, and the allowlist (global and per agent). Use the
-[session report](#session-reports) to tune it. Inside:
+On Linux, the launcher reads `AGENT_SANDBOX_CONFIG` if set, otherwise
+`~/.config/agent-sandbox/config.toml`. If that file does not exist, it falls back to the
+bundled `config/config.toml`. It does **not** merge configuration files or discover a
+workspace's config. This file holds the backend, read-only and read-write paths, device
+allowlist, environment pass-through, and network allowlist (global and per agent). Use
+the [session report](#session-reports) to tune it. Inside:
 
 - Only the project is writable: the nearest directory above the current one that has a
   `.git`. Outside a git repository the launcher refuses to start (run `git init` first), so
@@ -214,6 +217,47 @@ environment pass-through, and the allowlist (global and per agent). Use the
   WSL interop (`/run/WSL`, `/mnt/c`, Windows `PATH` entries) are not passed through.
 - Amp self-update is disabled (`AMP_SKIP_UPDATE_CHECK=1`) because its binary is mounted
   read-only. Update it outside the sandbox.
+
+### Optional devices (bwrap only)
+
+By default, bwrap creates an isolated `/dev` with basic devices; it does not expose host
+GPU devices. To opt in on a WSL host where `/dev/dxg` already works, preserve your active
+configuration and add the following **top-level** setting (before any `[network]` or
+other table header), keeping or changing the existing backend setting rather than
+duplicating it:
+
+```toml
+backend = "bwrap"
+devices = ["/dev/dxg"]
+```
+
+Use the updated launcher on the host, then exit the old sandbox and start a fresh one
+from an allowed project directory, for example `agent-sandbox --backend bwrap amp`.
+If your Amp runner runs inside that sandbox, stop and relaunch it inside the fresh
+sandbox yourself. Editing a config or restarting only a child process inside the old
+sandbox cannot add the mount. Do not replace your active config with this snippet or
+the bundled defaults: keep your projects, paths, environment and network settings.
+
+Each entry must be an existing character or block device at an absolute canonical path,
+with no symlinks, `~`, or `:`. Missing devices, regular files, directories and malformed
+lists fail clearly. A device must not overlap `private`, `read_only`, or `read_write`
+paths (including their ancestors and symlink aliases), or the launcher's built-in
+read-only paths. Resolve the conflict explicitly; listing a device under `read_write`
+is not a substitute, because ordinary binds are `nodev`. Nonempty device lists are
+rejected by gVisor (including a `--backend gvisor` override) and Windows MXC.
+
+The launcher uses exact-path `--dev-bind` mounts after creating the isolated `/dev` and
+adds only those device paths to Landlock's writable allowlist. Its existing file rules
+allow read/write and device ioctls where supported (ioctl restrictions require Landlock
+ABI 5+); seccomp's denied ioctls stay denied. No directory-wide device bind or privileged
+mode is used. Absent `devices` and `devices = []` preserve existing behavior.
+
+**Device access expands the sandbox's host-driver attack surface.** Only allow devices
+you trust agents to use; host permissions and driver restrictions still apply. This does
+not install GPU drivers/libraries or guarantee GPU framework compatibility. Validate
+your GPU workload in the fresh sandbox. `/usr/bin/python3 tests/devices.py` checks real
+bwrap access to harmless `/dev/zero` and `/dev/pts/ptmx`, default isolation, and rejections;
+it does not validate WSL GPU operation. `tests/smoke.sh` checks the other boundaries.
 
 ## Session reports
 
