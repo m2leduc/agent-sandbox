@@ -33,6 +33,13 @@ put "$repo/templates/sandbox-guidance.md" "$config/amp/AGENTS.md"
 put "$repo/hooks/openhands/hooks.json" "$HOME/.openhands/hooks.json"
 put "$repo/templates/sandbox-guidance.md" "$HOME/.openhands/skills/agent-sandbox.md"
 
+# OpenAI Codex: user AGENTS.md; enforcement via the launch shim below.
+put "$repo/templates/sandbox-guidance.md" "$HOME/.codex/AGENTS.md"
+
+# Mistral Vibe: user-level pre_tool hook + user AGENTS.md (+ launch shim backstop below).
+put "$repo/hooks/vibe/hooks.toml" "$HOME/.vibe/hooks.toml"
+put "$repo/templates/sandbox-guidance.md" "$HOME/.vibe/AGENTS.md"
+
 # Aider has no hook API: guidance via read:, enforcement via the launch shim below.
 if ! grep -qF "$guidance" "$HOME/.aider.conf.yml" 2>/dev/null; then
 	if grep -q '^read:' "$HOME/.aider.conf.yml" 2>/dev/null; then
@@ -43,7 +50,7 @@ if ! grep -qF "$guidance" "$HOME/.aider.conf.yml" 2>/dev/null; then
 	fi
 fi
 
-for agent in aider openhands; do
+for agent in aider openhands codex vibe; do
 	put "$repo/hooks/shims/require-sandbox" "$shims/$agent" 755
 done
 line="export PATH=\"$shims:\$PATH\"  # agent-sandbox launch guards"

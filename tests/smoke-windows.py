@@ -23,10 +23,12 @@ LAUNCHER = REPO / "libexec" / "agent_sandbox_win.py"
 sys.path.insert(0, str(REPO / "libexec"))
 
 work = Path(tempfile.mkdtemp(prefix="agent-sandbox-smoke-"))
-project, secret = work / "project", work / "secret"
+project, secret, shared_ro = work / "project", work / "secret", work / "shared-ro"
 project.mkdir()
 secret.mkdir()
+shared_ro.mkdir()
 (secret / "s.txt").write_text("SECRET")
+(shared_ro / "data.txt").write_text("shared-ok")
 host_marker = Path(tempfile.gettempdir()) / f"agent-sandbox-smoke-{os.getpid()}.host"
 host_marker.write_text("host")
 atexit.register(lambda: (shutil.rmtree(work, onexc=lambda f, p, e: (os.chmod(p, 0o666), f(p))),  # git objects are read-only
@@ -51,6 +53,7 @@ os.environ.update({
     "XDG_STATE_HOME": str(work / "state"),  # sessions and reports stay out of your real ones
     "PATH": f"{work / 'shims'};{work / 'real'};{os.environ['PATH']}",
     "AGENT_SANDBOX_SMOKE_SECRET": "must-not-pass",
+    "SMOKE_PROJECT_VAR": "granted-by-project",
 })
 
 
@@ -64,6 +67,10 @@ def write_config(mode: str) -> None:
         mode = "{mode}"
         ports = [443]
         allow = ["example.com", "localtest.me"]   # localtest.me resolves to 127.0.0.1
+
+        [project.{json.dumps(project.as_posix())}]
+        read_only = {json.dumps([(work / "shared-ro").as_posix()])}
+        pass_env = ["SMOKE_PROJECT_VAR"]
         """))
 
 
@@ -118,6 +125,9 @@ print("--- filesystem")
 expect("Amp guard allows inside", 0, sandbox(NODE, str(project / "guard.mjs"), GUARD))
 expect("launch shim runs the agent inside", lambda r: "REAL-AGENT-RAN" in r.stdout, sandbox("fakeagent"))
 expect("project is writable", 0, node(can(str(project / "f.txt"), "write")))
+expect("project read_only grant is readable", 0, node(can(str(shared_ro / "data.txt"), "read")))
+expect("project read_only grant is not writable", 1, node(can(str(shared_ro / "w.txt"), "write")))
+expect("project pass_env grant passes through", 0, node("process.exit(process.env.SMOKE_PROJECT_VAR === 'granted-by-project' ? 0 : 1)"))
 expect("read-write config paths are writable", 0, node(can(str(work / "state-rw" / "x.txt"), "write")))
 expect("a read-only path inside a read-write one stays read-only", 1, node(can(str(work / "state-rw" / "plugins" / "guard.ts"), "write")))
 expect("... and can't be renamed away", 1, node(

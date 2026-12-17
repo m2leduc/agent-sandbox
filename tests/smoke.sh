@@ -9,10 +9,36 @@ sandbox="$repo/bin/agent-sandbox"
 work=$(mktemp -d)
 marker="agent-sandbox-smoke-$$"
 private_store="$HOME/.cache/agent-sandbox/home/.cache/$marker"
-trap 'rm -rf "$work" /tmp/$marker.* /var/tmp/$marker.* "$HOME/.cache/$marker" "$private_store"' EXIT
+fwd_pids=()
+trap 'for p in "${fwd_pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work" /tmp/$marker.* /var/tmp/$marker.* "$HOME/.cache/$marker" "$private_store"' EXIT
 touch "/tmp/$marker.host" "/var/tmp/$marker.host"
 mkdir -p "$HOME/.cache/$marker" && touch "$HOME/.cache/$marker/host"
-mkdir "$work/project" "$work/plain" && git -C "$work/project" init -q
+mkdir "$work/project" "$work/plain" "$work/shared-ro" && git -C "$work/project" init -q
+echo "shared-ok" >"$work/shared-ro/data.txt"
+# Host-side dummy TCP and Unix-socket servers (simulating host/Docker PostgreSQL) plus one unforwarded TCP port.
+python3 - "$work/tcp.port" "$work/blocked.port" "$work/pg.sock" <<'EOF' &
+import os, socket, sys, threading
+def serve(sock, payload):
+    while True:
+        try:
+            conn, _ = sock.accept()
+        except OSError:
+            break
+        conn.sendall(payload)
+        conn.close()
+t1 = socket.socket(); t1.bind(("127.0.0.1", 0)); t1.listen(5)
+open(sys.argv[1], "w").write(str(t1.getsockname()[1]))
+t2 = socket.socket(); t2.bind(("127.0.0.1", 0)); t2.listen(5)
+open(sys.argv[2], "w").write(str(t2.getsockname()[1]))
+u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); u.bind(sys.argv[3]); u.listen(5)
+for s, p in ((t1, b"PG-TCP-OK\n"), (t2, b"SHOULD-NOT-REACH\n"), (u, b"PG-UNIX-OK\n")):
+    threading.Thread(target=serve, args=(s, p), daemon=True).start()
+threading.Event().wait()
+EOF
+fwd_pids+=($!)
+for _ in $(seq 1 50); do [ -S "$work/pg.sock" ] && [ -s "$work/blocked.port" ] && break; sleep 0.05; done
+tcp_host_port=$(cat "$work/tcp.port")
+blocked_host_port=$(cat "$work/blocked.port")
 # Look-alikes of every tool agent-sandbox runs, first on PATH: none of them may run.
 mkdir "$work/fakebin" && for tool in bwrap runsc socat squid git python3; do
 	printf '#!/bin/sh\ntouch "%s/fake-ran"\nexit 1\n' "$work" >"$work/fakebin/$tool" && chmod +x "$work/fakebin/$tool"
@@ -29,6 +55,16 @@ pass_env = ["TERM"]
 [network]
 ports = [443]
 allow = ["example.com", "localtest.me"]   # localtest.me resolves to 127.0.0.1
+
+[project."$work/project"]
+read_only = ["$work/shared-ro"]
+pass_env = ["SMOKE_PROJECT_VAR"]
+[[project."$work/project".forwards]]
+listen = 15432
+target = "127.0.0.1:$tcp_host_port"
+[[project."$work/project".forwards]]
+listen = 15433
+target = "unix:$work/pg.sock"
 EOF
 # Seccomp probes. Each exits 0 only if the call fails with the errno the policy sets, so a
 # missing or broken filter fails the check. The project dir is visible in both backends.
@@ -78,6 +114,7 @@ sys.exit(0 if ok else 1)
 EOF
 export AGENT_SANDBOX_CONFIG="$work/config.toml"
 export XDG_STATE_HOME="$work/state"   # keep session reports out of your real report directory
+export SMOKE_PROJECT_VAR="granted-by-project"
 cd "$work/project" || exit 1
 failures=0
 
@@ -97,8 +134,10 @@ expect() { # expect NAME EXPECTED_EXIT COMMAND...
 
 inside() { "$sandbox" --backend "$backend" -- sh -c "$1" </dev/null; }
 guard=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$repo/hooks/openhands/hooks.json")
+vibe_guard=$(python3 -c 'import tomllib,sys; print(tomllib.load(open(sys.argv[1],"rb"))["hooks"][0]["command"])' "$repo/hooks/vibe/hooks.toml")
 
 expect "guard blocks outside the sandbox" 2 sh -c "$guard"
+expect "vibe guard denies outside the sandbox" 0 sh -c 'out=$(sh -c "$1"); printf "%s" "$out" | grep -q "\"decision\":\"deny\""' _ "$vibe_guard"
 expect "refuses to start outside a git repository" 1 sh -c "cd '$work/plain' && '$sandbox' -- touch '$work/plain/f' </dev/null || test -e '$work/plain/f'"
 expect "refuses a repository outside the projects directories" 1 sh -c "cd '$work/elsewhere' && '$sandbox' -- touch '$work/elsewhere/f' </dev/null || test -e '$work/elsewhere/f'"
 expect "launch shim refuses outside the sandbox" 126 sh -c "ln -s '$repo/hooks/shims/require-sandbox' '$work/aider' && '$work/aider'"
@@ -112,7 +151,13 @@ command -v runsc >/dev/null && backends+=(gvisor)
 for backend in "${backends[@]}"; do
 	echo "--- $backend"
 	expect "guard allows inside" 0 inside "$guard"
+	expect "vibe guard allows inside (empty stdout)" 0 "$sandbox" --backend "$backend" -- sh -c 'test -z "$(sh -c "$1")"' _ "$vibe_guard"
 	expect "project is writable" 0 inside "touch '$work/project/f'"
+	expect "project read_only grant is readable and not writable" 0 inside "grep -qx shared-ok '$work/shared-ro/data.txt' && ! touch '$work/shared-ro/w'"
+	expect "project pass_env grant passes through" 0 inside "[ \"\$SMOKE_PROJECT_VAR\" = granted-by-project ]"
+	expect "TCP forward reaches host port via sandbox loopback" 0 inside "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", 15432), 5); assert s.recv(32) == b\"PG-TCP-OK\\n\"'"
+	expect "Unix socket forward reaches host socket via sandbox loopback" 0 inside "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", 15433), 5); assert s.recv(32) == b\"PG-UNIX-OK\\n\"'"
+	expect "unforwarded host loopback port is still unreachable" 1 inside "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", $blocked_host_port), 2)'"
 	expect "PATH can't replace agent-sandbox's tools" 1 sh -c "PATH='$work/fakebin':\$PATH '$sandbox' --backend $backend -- true </dev/null; test -e '$work/fake-ran'"
 	expect "the project's .git is read-only (config, hooks, commondir, rename)" 0 inside "! git config core.fsmonitor x && ! touch .git/hooks/pre-push && ! touch .git/commondir && ! mv .git .git-old"
 	git config core.worktree "$work"

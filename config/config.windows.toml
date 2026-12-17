@@ -12,6 +12,8 @@ read_write = [
   "~/.local/share/amp",         # Amp credentials and state
   "~/.aider",                   # Aider caches and history
   "~/.openhands",               # OpenHands settings and conversations
+  "~/.codex",                   # OpenAI Codex CLI state, auth and history
+  "~/.vibe",                    # Mistral Vibe CLI state, logs and history
   "%LOCALAPPDATA%/uv/cache",    # uv package cache
   "%LOCALAPPDATA%/npm-cache",   # npm cache
 ]
@@ -22,9 +24,10 @@ read_only = [
   "C:/Program Files",           # system-wide toolchains (Git, Node.js, ...), like /usr on Linux
   "C:/Program Files (x86)",
   "%APPDATA%/npm",              # npm global packages, including the Amp CLI (self-update is disabled inside)
-  "~/.local/bin",               # uv tool entry points (aider, openhands)
+  "~/.local/bin",               # uv tool entry points (aider, openhands, vibe)
   "%APPDATA%/uv",               # uv tool environments and managed Pythons
   "%LOCALAPPDATA%/Programs/Python",
+  "%LOCALAPPDATA%/Programs/OpenAI/Codex/bin",
   "~/.local/share/agent-sandbox/shims",
   # Add the toolchains your projects need, e.g. "~/.cargo" and "~/.rustup" (read_write if
   # builds must download crates), "~/go", "C:/ProgramData/chocolatey".
@@ -38,6 +41,14 @@ read_only = [
   "~/.aider.conf.yml",
   "~/.openhands/hooks.json",
   "~/.openhands/skills",
+  "~/.codex/AGENTS.md",         # keep Codex guidance and config immutable
+  "~/.codex/AGENTS.override.md",
+  "~/.codex/config.toml",
+  "~/.codex/hooks.json",
+  "~/.vibe/AGENTS.md",          # keep Mistral Vibe guidance and config immutable
+  "~/.vibe/hooks.toml",
+  "~/.vibe/config.toml",
+  "~/.vibe/config.d",
 ]
 
 # Environment variables passed into the sandbox (glob patterns, case-insensitive). Everything
@@ -46,6 +57,7 @@ pass_env = [
   "TERM", "COLORTERM", "TERM_PROGRAM", "WT_SESSION", "LANG", "TZ",
   "EDITOR", "VISUAL", "NO_COLOR", "FORCE_COLOR",
   "AMP_*", "*_API_KEY", "*_API_BASE", "AIDER_*", "LLM_*", "OPENHANDS_*", "LITELLM_*",
+  "CODEX_*", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "VIBE_*", "MISTRAL_*",
 ]
 
 [network]
@@ -74,4 +86,18 @@ openhands = [
   "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
   "llm-proxy.app.all-hands.dev", "app.all-hands.dev", "raw.githubusercontent.com",
 ]
+codex = ["api.openai.com", "auth.openai.com", "chatgpt.com"]
+vibe = ["api.mistral.ai", "console.mistral.ai", "chat.mistral.ai"]
 # `agent-sandbox` with no command (or cmd/powershell) opens a shell with only [network].allow.
+
+# Per-project grants, matched by the resolved git root (kept here, never inside a repo).
+# In pinned mode, [[project."...".forwards]] opens direct TCP egress to a remote or LAN
+# database (host loopback and Unix sockets are Linux/WSL2-only on current Windows builds).
+# [project."~/src/my-app"]
+# read_only = ["~/src/shared-schemas", "~/data/fixtures"]
+# pass_env = ["DATABASE_URL", "PG*"]
+# [project."~/src/my-app".network]
+# allow = ["registry.npmjs.org"]
+# ports = [443]
+# [[project."~/src/my-app".forwards]]
+# target = "db.staging.example.com:5432"

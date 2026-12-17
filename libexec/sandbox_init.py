@@ -131,9 +131,9 @@ def load_seccomp(path: str) -> None:
     _check(libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(prog), 0, 0), "prctl(PR_SET_SECCOMP)")
 
 
-def start_bridge() -> None:
-    """socat 127.0.0.1:3128 -> proxy.sock (the host's Squid). Double-forked so it is reparented
-    to the sandbox's init instead of becoming a stray child of the agent."""
+def start_bridge(port: int, sock: str, label: str = "proxy") -> None:
+    """socat 127.0.0.1:<port> -> <sock>. Double-forked so it is reparented to the sandbox's
+    init instead of becoming a stray child of the agent."""
     if os.fork() == 0:
         if os.fork() == 0:
             # stderr too: socat logs every aborted tunnel ("Connection reset by peer") at error
@@ -141,16 +141,16 @@ def start_bridge() -> None:
             devnull = os.open(os.devnull, os.O_RDWR)
             for fd in (0, 1, 2):
                 os.dup2(devnull, fd)
-            os.execv(shutil.which("socat", path=SYSTEM_PATH), ["socat", f"TCP-LISTEN:{PROXY_PORT},bind=127.0.0.1,reuseaddr,fork", f"UNIX-CONNECT:{PROXY_SOCKET}"])
+            os.execv(shutil.which("socat", path=SYSTEM_PATH), ["socat", f"TCP-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork", f"UNIX-CONNECT:{sock}"])
         os._exit(0)
     os.wait()
     for _ in range(200):  # don't exec the agent before the bridge accepts connections
         try:
-            socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=0.1).close()
+            socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
             return
         except OSError:
             time.sleep(0.01)
-    sys.exit("agent-sandbox: proxy bridge (socat) did not start")
+    sys.exit(f"agent-sandbox: {label} bridge (socat) did not start")
 
 
 def run_as_pid1(argv: list[str]) -> None:
@@ -172,6 +172,7 @@ def main() -> None:
     split = lambda name: [p for p in os.environ.pop(name, "").split(os.pathsep) if p]
     read_only, read_write = split("AGENT_SANDBOX_LANDLOCK_RO"), split("AGENT_SANDBOX_LANDLOCK_RW")
     ports = [int(p) for p in split("AGENT_SANDBOX_LANDLOCK_PORTS")]
+    forwards = json.loads(os.environ.pop("AGENT_SANDBOX_FORWARDS", "[]"))
 
     if os.environ.pop("AGENT_SANDBOX_LANDLOCK", "") == "1":
         try:
@@ -189,7 +190,9 @@ def main() -> None:
 
     if not shutil.which(argv[0]):
         sys.exit(f"agent-sandbox: command not found inside the sandbox: {argv[0]} (is its directory listed in read_only?)")
-    start_bridge()
+    start_bridge(PROXY_PORT, PROXY_SOCKET, "proxy")
+    for port, sock in forwards:
+        start_bridge(int(port), sock, f"forward :{port}")
     try:
         load_seccomp(os.environ.pop("AGENT_SANDBOX_AGENT_SECCOMP"))
     except (KeyError, OSError) as e:  # fail closed: never start the agent without it

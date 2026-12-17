@@ -11,6 +11,7 @@ it exits and saved under %LOCALAPPDATA%\\agent-sandbox\\reports.
 """
 
 import fnmatch
+import ipaddress
 import json
 import os
 import platform
@@ -112,6 +113,20 @@ def project_root() -> str:
     return root
 
 
+def project_grant(config: dict, project: str) -> dict:
+    """Per-project overrides from [project."<path>"] in host config.toml (exact project-root match)."""
+    grants = config.get("project", {})
+    if not isinstance(grants, dict):
+        die("[project] in config.toml must be a table of project paths")
+    target = os.path.normcase(project)
+    for raw_path, grant in grants.items():
+        if os.path.normcase(os.path.realpath(expand(raw_path))) == target:
+            if not isinstance(grant, dict):
+                die(f"[project.{raw_path!r}] must be a table")
+            return grant
+    return {}
+
+
 def within(path: str, roots: list[str]) -> bool:
     path = os.path.normcase(path)
     return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in map(os.path.normcase, roots))
@@ -169,8 +184,8 @@ def deniable(entry: os.DirEntry) -> bool:
         return False
 
 
-def sandbox_env(config: dict, token: str, token_file: str, proxy_url: str | None) -> list[str]:
-    patterns = [p.upper() for p in config.get("pass_env", [])]
+def sandbox_env(pass_env: list[str], token: str, token_file: str, proxy_url: str | None) -> list[str]:
+    patterns = [p.upper() for p in pass_env]
     env = {k: os.environ[k] for k in WINDOWS_ENV if k in os.environ}
     env.update({k: v for k, v in os.environ.items() if any(fnmatch.fnmatchcase(k.upper(), p) for p in patterns)})
     env.update({
@@ -205,6 +220,46 @@ def pinned_rules(hosts: list[str], ports: list[int], notes: list[str]) -> list[d
     if not cidrs:
         return []
     return [{"to": cidrs, "ports": [{"protocol": "tcp", "port": p} for p in ports]}]
+
+
+def forward_rules(raw: list, mode: str, notes: list[str]) -> tuple[list[dict], list[str]]:
+    """Explicit TCP forward rules for Windows pinned mode (private/LAN IPs allowed; loopback and Unix sockets noted)."""
+    rules, active = [], []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            die("each forwards entry must be a table with target")
+        target = entry.get("target")
+        if not isinstance(target, str) or not target:
+            die(f"invalid forward target {target!r}")
+        if target.startswith("unix:"):
+            notes.append(f"forward {target}: Unix socket targets are not supported on Windows")
+            continue
+        host, sep, port_s = target.rpartition(":")
+        host = host.strip("[]")
+        if not sep or not host or not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+            die(f"invalid forward target {target!r} (expected 'host:port')")
+        port = int(port_s)
+        if host.lower() == "localhost":
+            notes.append(f"forward {target}: host loopback is not reachable from MXC containers on current Windows builds; use a remote/LAN IP or WSL2")
+            continue
+        if mode != "pinned":
+            notes.append(f'forward {target}: direct TCP forwards require [network] mode = "pinned" on Windows')
+            continue
+        try:
+            addresses = {info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+        except OSError as e:
+            notes.append(f"forward {target}: could not resolve {host}: {e}")
+            continue
+        cidrs = []
+        for a in sorted(addresses):
+            if ipaddress.ip_address(a.split("%", 1)[0]).is_loopback:
+                notes.append(f"forward {target}: skipped {a} (host loopback is not reachable from MXC containers)")
+            else:
+                cidrs.append({"cidr": f"{a}/{128 if ':' in a else 32}"})
+        if cidrs:
+            rules.append({"to": cidrs, "ports": [{"protocol": "tcp", "port": port}]})
+            active.append(target)
+    return rules, active
 
 
 def command_line(cmd: list[str]) -> str:
@@ -251,17 +306,22 @@ def run(argv: list[str]) -> int:
     wxc = wxc_exec(config)
     cmd = argv or [os.environ.get("COMSPEC", "cmd.exe")]
     agent = Path(cmd[0]).stem.lower()
+    project = project_root()
+    grant = project_grant(config, project)
     network = config.get("network", {})
+    grant_net = grant.get("network", {})
     mode = mode_override or network.get("mode", "proxy")
     if mode not in ("proxy", "pinned"):
         die(f"unknown network mode {mode!r} (proxy or pinned)")
-    hosts = network.get("allow", []) + network.get("agents", {}).get(agent, [])
-    ports = network.get("ports", [443])
+    hosts = list(dict.fromkeys(network.get("allow", []) + network.get("agents", {}).get(agent, []) + grant_net.get("allow", [])))
+    ports = list(dict.fromkeys(network.get("ports", [443]) + grant_net.get("ports", [])))
     notes = []  # go into the exit report: anything printed now would be wiped or garbled by a TUI
     if agent not in SHELLS and agent not in network.get("agents", {}):
         notes.append(f"no [network.agents] entry for {agent!r}; only [network].allow was reachable")
+    fwd_rules, active_forwards = forward_rules(config.get("forwards", []) + grant.get("forwards", []), mode, notes)
+    if active_forwards:
+        notes.append("forwards: " + ", ".join(active_forwards))
 
-    project = project_root()
     cwd = os.path.realpath(os.getcwd())
     commandline = command_line(cmd)
     # The token is the only session file visible inside. The private files (policy with the
@@ -277,8 +337,11 @@ def run(argv: list[str]) -> int:
     token = secrets.token_hex(16)
     (pub / "token").write_text(token + "\n")
 
-    read_write = [p for p in existing(config.get("read_write", [])) if not within(p, [project])] + [project]
-    read_only = existing(config.get("read_only", [])) + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub)]
+    grant_rw = existing(grant.get("read_write", []))
+    grant_ro = existing(grant.get("read_only", []))
+    pass_env = config.get("pass_env", []) + grant.get("pass_env", [])
+    read_write = [p for p in existing(config.get("read_write", [])) + grant_rw if not within(p, [project])] + [project]
+    read_only = existing(config.get("read_only", [])) + grant_ro + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub)]
     proxy, code, started = None, None, time.time()
     log = session / "wxc-exec.log"
     access_log = session / "access.log"  # None below: no proxy sees the traffic
@@ -286,7 +349,7 @@ def run(argv: list[str]) -> int:
         roots, denied = filesystem_policy(read_write, read_only)
         git_start = report.git_snapshot(project)
         proxy_url = None
-        if not hosts:
+        if not hosts and not fwd_rules:
             net = {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}}
             net_summary = "no network (empty allowlist)"
         elif mode == "proxy":
@@ -298,7 +361,7 @@ def run(argv: list[str]) -> int:
             net_summary = f"allowlist proxy at {proxy_url} (direct egress blocked)"
         else:
             access_log = None
-            rules = pinned_rules(hosts, ports, notes)
+            rules = pinned_rules(hosts, ports, notes) + fwd_rules
             net = {"egress": {"default": "deny", **({"allow": rules} if rules else {})},
                    "ingress": {"default": "deny", "hostLoopback": "deny"}}
             net_summary = f"pinned: the container firewall allows {sum(len(r['to']) for r in rules)} addresses resolved at launch"
@@ -308,7 +371,7 @@ def run(argv: list[str]) -> int:
             "containerId": f"agent-sandbox-{session.name}",
             "containment": "processcontainer",
             "process": {"commandLine": commandline, "cwd": cwd, "inheritDefaultEnv": False,
-                        "env": sandbox_env(config, token, str(pub / "token"), proxy_url)},
+                        "env": sandbox_env(pass_env, token, str(pub / "token"), proxy_url)},
             "filesystem": {"readwritePaths": read_write, "readonlyPaths": roots + read_only, "deniedPaths": denied},
             "fallback": {"allowDaclMutation": False},  # never fall back to changing ACLs on your files
             "ui": {"disable": False},  # many executables need user32 to initialise
@@ -347,13 +410,31 @@ def run(argv: list[str]) -> int:
         if proxy:
             proxy.stop()
         if code is not None:
+            isolation = {
+                "containment": "MXC ProcessContainer (base-container tier)",
+                "filesystem": (f"project read-write, {len(read_write) - 1} more read-write and {len(read_only)} read-only grants, "
+                               f"{len(denied)} denied paths"),
+                "network": net_summary,
+            }
+            if grant:
+                parts = []
+                if grant_ro:
+                    parts.append(f"{len(grant_ro)} read-only")
+                if grant_rw:
+                    parts.append(f"{len(grant_rw)} read-write")
+                if grant.get("pass_env"):
+                    parts.append(f"env {', '.join(grant['pass_env'])}")
+                if grant_net.get("allow"):
+                    parts.append(f"hosts {', '.join(grant_net['allow'])}")
+                if parts:
+                    isolation["project grants"] = "; ".join(parts)
+            if active_forwards:
+                isolation["forwards"] = ", ".join(active_forwards)
             try:
                 r = report.build(
                     agent=agent, command=cmd, backend="mxc", platform=None, project=project, started=started,
                     exit_code=code, allow=hosts, ports=ports,
-                    isolation={"containment": "MXC ProcessContainer (base-container tier)", "filesystem":
-                               f"project read-write, {len(read_write) - 1} more read-write and {len(read_only)} read-only grants, "
-                               f"{len(denied)} denied paths", "network": net_summary},
+                    isolation=isolation,
                     config_path=USER_CONFIG, access_log=access_log, git_start=git_start, notes=notes)
                 path = report.save(r, access_log)
                 print("\n".join(report.summary(r, path)), file=sys.stderr)

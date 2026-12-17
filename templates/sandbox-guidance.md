@@ -9,7 +9,8 @@ can read it, you are on the user's own machine, not in a cloud sandbox.
 - Stop. Do not retry, and do not try a different tool, a subagent, or an MCP server to do
   the same thing.
 - Tell the user, in one sentence, to quit and restart from the project directory with
-  `agent-sandbox amp`, `agent-sandbox aider`, or `agent-sandbox openhands`.
+  `agent-sandbox amp`, `agent-sandbox aider`, `agent-sandbox openhands`,
+  `agent-sandbox codex`, or `agent-sandbox vibe`.
 
 ## What the sandbox allows
 
@@ -34,13 +35,17 @@ can read it, you are on the user's own machine, not in a cloud sandbox.
   package manager to bypass the proxy. Tell the user the exact host and why it is needed;
   they can add it to `~/.config/agent-sandbox/config.toml`.
 - Do not try to read, change, or disable the sandbox, its hooks, or its configuration:
-  `~/.config/agent-sandbox`, `~/.config/amp/plugins`, `~/.openhands/hooks.json`, and any
-  `.amp/plugins` or `.openhands/hooks.json` you might add to a project.
+  `~/.config/agent-sandbox`, `~/.config/amp/plugins`, `~/.openhands/hooks.json`,
+  `~/.vibe/hooks.toml`, `~/.codex/AGENTS.md`, `~/.vibe/AGENTS.md`, and any
+  `.amp/plugins`, `.openhands/hooks.json`, `.codex/hooks.json`, or `.vibe/hooks.toml` you
+  might add to a project.
 - A "Read-only file system" or "Permission denied" error outside the project directory is
   intended. Put the files inside the project, or ask the user.
 - Under the gVisor backend you appear as `root`. This root has no privileges on the host,
   so do not take it as permission to change system configuration.
 - Unix domain sockets cannot be created (`socket(AF_UNIX)` fails with EPERM); pipes and
   `socketpair()` work. Configure tools and dev servers to use TCP on loopback instead.
+  If the user granted a PostgreSQL forward for this project, connect over TCP on
+  `127.0.0.1:<port>` (for example `PGHOST=127.0.0.1 PGPORT=5432`).
 - Dev servers you start listen only inside the sandbox. On recent kernels, Landlock lets
   you connect only to loopback ports the user allowed (`tcp_connect_ports`).

@@ -55,6 +55,10 @@ Put "$repo\templates\sandbox-guidance.windows.md" (Join-Path $config 'amp\AGENTS
 # shell command, so on Windows the launch shim below is the only OpenHands guard.
 Put "$repo\templates\sandbox-guidance.windows.md" (Join-Path $Target '.openhands\skills\agent-sandbox.md')
 
+# OpenAI Codex and Mistral Vibe: user AGENTS.md; enforcement via the launch shims below.
+Put "$repo\templates\sandbox-guidance.windows.md" (Join-Path $Target '.codex\AGENTS.md')
+Put "$repo\templates\sandbox-guidance.windows.md" (Join-Path $Target '.vibe\AGENTS.md')
+
 # Aider has no hook API: guidance via read:, enforcement via the launch shim below.
 $aiderConf = Join-Path $Target '.aider.conf.yml'
 $guidanceYaml = $guidance -replace '\\', '/'
@@ -68,7 +72,7 @@ if (-not $conf.Contains($guidanceYaml)) {
 	}
 }
 
-foreach ($agent in 'aider', 'openhands') {
+foreach ($agent in 'aider', 'openhands', 'codex', 'vibe') {
 	Put "$repo\hooks\shims\require-sandbox.cmd" (Join-Path $shims "$agent.cmd")
 }
 

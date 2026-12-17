@@ -1,12 +1,12 @@
 # agent-sandbox
 
-Runs coding agents (Amp, Aider, OpenHands) on stock Ubuntu under WSL2 inside a sandbox
-whose only network route is a domain allowlist. Each agent also gets a guard that refuses
-to work if you forget to start it through the sandbox. A native Windows version built on
-Microsoft Execution Containers is described in [Windows](#windows).
+Runs coding agents (Amp, Aider, OpenHands, Codex, Mistral Vibe) on stock Ubuntu under WSL2
+inside a sandbox whose only network route is a domain allowlist. Each agent also gets a
+guard that refuses to work if you forget to start it through the sandbox. A native Windows
+version built on Microsoft Execution Containers is described in [Windows](#windows).
 
 ```
-agent-sandbox amp            # or: aider, openhands, or no argument for a sandboxed shell
+agent-sandbox amp            # or: aider, openhands, codex, vibe, or no argument for a sandboxed shell
 agent-sandbox --backend gvisor amp
 ```
 
@@ -152,12 +152,19 @@ Outside the sandbox the file can't exist, because creating `/run/...` needs root
 |---|---|---|
 | Amp | System plugin, `tool.call` → `reject-and-continue` | `~/.config/amp/plugins/agent-sandbox-guard.ts` |
 | OpenHands | User `PreToolUse` hook, exit 2 blocks with a reason shown to the model | `~/.openhands/hooks.json` |
-| Aider | No hook API exists, so a launch shim refuses to start outside the sandbox | `~/.local/share/agent-sandbox/shims/aider` (first on `PATH`) |
-| OpenHands | The same launch shim, as a backstop (see gaps) | `~/.local/share/agent-sandbox/shims/openhands` |
+| Mistral Vibe | User `pre_tool` hook (`strict = true`), returns `{"decision": "deny"}` | `~/.vibe/hooks.toml` |
+| Aider, Codex | Launch shim refuses to start outside the sandbox | `~/.local/share/agent-sandbox/shims/{aider,codex}` (first on `PATH`) |
+| OpenHands, Vibe | The same launch shim, as a backstop (see gaps) | `~/.local/share/agent-sandbox/shims/{openhands,vibe}` |
 
 Amp loads `~/.config/amp/plugins/` and `~/.config/amp/AGENTS.md` only on the machine where
 they live. Orbs don't see them. Do **not** import the guard into your *personal* plugins:
 those load everywhere, including orbs, where it would block every tool call.
+
+Codex has its own inner OS sandbox (`bwrap`/Landlock on Linux), which cannot nest inside
+`agent-sandbox` because seccomp denies nested namespaces. Run Codex inside `agent-sandbox`
+with `--sandbox danger-full-access` (or `sandbox_mode = "danger-full-access"`) so
+`agent-sandbox` is the outer boundary. Mistral Vibe's shared app-server tries to open a
+Unix socket, fails with `EPERM`, and falls back automatically to its private stdio server.
 
 ## Guidance file (sample AGENTS.md)
 
@@ -168,6 +175,8 @@ working *on* this repo don't load it. `install.sh` places it at:
 
 - Amp: `~/.config/amp/AGENTS.md`
 - OpenHands: `~/.openhands/skills/agent-sandbox.md` (a user skill with no trigger is always active)
+- Codex: `~/.codex/AGENTS.md`
+- Mistral Vibe: `~/.vibe/AGENTS.md`
 - Aider: `read: [~/.config/agent-sandbox/AGENTS.md]` in `~/.aider.conf.yml`
 
 ## Configuration
@@ -258,6 +267,41 @@ not install GPU drivers/libraries or guarantee GPU framework compatibility. Vali
 your GPU workload in the fresh sandbox. `/usr/bin/python3 tests/devices.py` checks real
 bwrap access to harmless `/dev/zero` and `/dev/pts/ptmx`, default isolation, and rejections;
 it does not validate WSL GPU operation. `tests/smoke.sh` checks the other boundaries.
+
+### Per-project grants and PostgreSQL forwards
+
+Project-specific grants live in host `config.toml` under `[project."<path>"]` (matched
+against the resolved git root), never inside a repository. A project block can grant extra
+`read_only` (or `read_write`, with `.git` pinned read-only) paths, `pass_env` patterns,
+`network.allow` / `network.ports`, and explicit `forwards`:
+
+```toml
+[project."~/src/billing-api"]
+read_only = ["~/src/shared-schemas", "~/data/fixtures"]
+pass_env = ["DATABASE_URL", "PG*"]
+
+[[project."~/src/billing-api".forwards]]
+listen = 5432                                       # 127.0.0.1:5432 inside the sandbox
+target = "127.0.0.1:5432"                           # host-native or Docker -p 127.0.0.1:5432:5432
+
+[[project."~/src/billing-api".forwards]]
+listen = 5433
+target = "unix:/var/run/postgresql/.s.PGSQL.5432"   # host or Docker bind-mounted socket
+
+[[project."~/src/billing-api".forwards]]
+listen = 5434
+target = "db.staging.example.com:5432"              # external remote PostgreSQL
+```
+
+On Linux (`bwrap` and `gVisor`), each forward runs a host-side `socat` bridged over a
+session Unix socket to `127.0.0.1:<listen>` inside the sandbox before `sandbox_init.py`
+loads the `AF_UNIX` seccomp filter, and adds `<listen>` to Landlock's `tcp_connect_ports`.
+The agent still cannot create Unix sockets or reach `/var/run/docker.sock`; connect over
+TCP (`PGHOST=127.0.0.1 PGPORT=5432`). When forwarding to a host Unix socket, `socat`
+connects under your host UID (satisfying PostgreSQL `peer` auth), so use a dedicated
+least-privilege database role with password auth (`scram-sha-256`) rather than a superuser
+role. On Windows, `forwards` adds direct TCP egress rules for remote or LAN targets in
+`pinned` mode; host loopback and Unix sockets are Linux/WSL2-only on current Windows builds.
 
 ## Session reports
 

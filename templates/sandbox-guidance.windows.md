@@ -9,7 +9,8 @@ configuration. If you can read it, you are on the user's own machine, not in a c
 - Stop. Do not retry, and do not try a different tool, a subagent, or an MCP server to do
   the same thing.
 - Tell the user, in one sentence, to quit and restart from the project directory with
-  `agent-sandbox amp`, `agent-sandbox aider`, or `agent-sandbox openhands`.
+  `agent-sandbox amp`, `agent-sandbox aider`, `agent-sandbox openhands`,
+  `agent-sandbox codex`, or `agent-sandbox vibe`.
 
 ## What the sandbox allows
 
@@ -33,8 +34,9 @@ configuration. If you can read it, you are on the user's own machine, not in a c
   addresses, or asking the package manager to bypass the proxy. Tell the user the exact host
   and why it is needed; they can add it to `%USERPROFILE%\.config\agent-sandbox\config.toml`.
 - Do not try to read, change, or disable the sandbox, its hooks, or its configuration:
-  `~\.config\agent-sandbox`, `~\.config\amp\plugins`, `~\.local\share\agent-sandbox`, and any
-  `.amp\plugins` you might add to a project.
+  `~\.config\agent-sandbox`, `~\.config\amp\plugins`, `~\.local\share\agent-sandbox`,
+  `~\.codex\AGENTS.md`, `~\.vibe\AGENTS.md`, and any `.amp\plugins`, `.codex\hooks.json`,
+  or `.vibe\hooks.toml` you might add to a project.
 - "Access is denied" or `EPERM` outside the project directory is intended. Put the files
   inside the project, or ask the user.
 - Dev servers you start listen only inside the sandbox.

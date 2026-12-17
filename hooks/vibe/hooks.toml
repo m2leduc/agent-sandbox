@@ -1,0 +1,8 @@
+[[hooks]]
+name = "agent-sandbox-guard"
+type = "pre_tool"
+match = "*"
+timeout = 10.0
+strict = true
+description = "Refuse tool calls when Mistral Vibe is started outside agent-sandbox."
+command = '''test -n "$AGENT_SANDBOX_SESSION" && test "$(cat /run/agent-sandbox/session/token 2>/dev/null)" = "$AGENT_SANDBOX_SESSION" && exit 0; printf '%s\n' '{"decision":"deny","reason":"Mistral Vibe is NOT running inside the sandbox, so no tool may run. Do not retry or try other tools. Tell the user to quit and restart from the project directory with: agent-sandbox vibe"}' '''

@@ -146,6 +146,50 @@ def project_root(projects: list[str]) -> str:
     return root
 
 
+def project_grant(config: dict, project: str) -> dict:
+    """Per-project overrides from [project."<path>"] in host config.toml (exact git-root match)."""
+    grants = config.get("project", {})
+    if not isinstance(grants, dict):
+        die("[project] in config.toml must be a table of project paths")
+    for raw_path, grant in grants.items():
+        if os.path.realpath(os.path.expanduser(raw_path)) == project:
+            if not isinstance(grant, dict):
+                die(f"[project.{raw_path!r}] must be a table")
+            return grant
+    return {}
+
+
+def parse_forwards(raw: list) -> list[tuple[int, str, str]]:
+    """Validates [[...forwards]] entries into (listen_port, display_target, socat_target)."""
+    parsed, seen = [], set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            die("each forwards entry must be a table with listen and target")
+        listen, target = entry.get("listen"), entry.get("target")
+        if isinstance(listen, bool) or not isinstance(listen, int) or not (1 <= listen <= 65535):
+            die(f"forward listen port must be an integer 1..65535 (got {listen!r})")
+        if listen == PROXY_PORT:
+            die(f"forward listen port {listen} conflicts with the proxy bridge port")
+        if listen in seen:
+            die(f"duplicate forward listen port {listen}")
+        if not isinstance(target, str) or not target or "," in target or any(c.isspace() or ord(c) < 32 for c in target):
+            die(f"invalid forward target {target!r} (expected 'host:port' or 'unix:/abs/path')")
+        if target.startswith("unix:"):
+            path = os.path.expanduser(target[5:])
+            if not os.path.isabs(path):
+                die(f"forward unix target {target!r} must be an absolute path")
+            socat_dst = f"UNIX-CONNECT:{path}"
+        else:
+            host, sep, port_s = target.rpartition(":")
+            host = host.strip("[]")
+            if not sep or not host or not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+                die(f"invalid forward target {target!r} (expected 'host:port' or 'unix:/abs/path')")
+            socat_dst = f"TCP6:[{host}]:{port_s}" if ":" in host else f"TCP:{host}:{port_s}"
+        seen.add(listen)
+        parsed.append((listen, target, socat_dst))
+    return parsed
+
+
 def unshare_hardlinks(project: str) -> int:
     """Replaces files that have other hard links with copies and returns how many. A venv uv
     made on the host is hard-linked to uv's cache (pnpm links node_modules to its store), so
@@ -164,9 +208,8 @@ def unshare_hardlinks(project: str) -> int:
     return copied
 
 
-def sandbox_env(config: dict, token: str, backend: str) -> dict:
-    patterns = config.get("pass_env", [])
-    env = {k: v for k, v in os.environ.items() if any(fnmatch.fnmatchcase(k, p) for p in patterns)}
+def sandbox_env(pass_env: list[str], token: str, backend: str) -> dict:
+    env = {k: v for k, v in os.environ.items() if any(fnmatch.fnmatchcase(k, p) for p in pass_env)}
     proxy = f"http://127.0.0.1:{PROXY_PORT}"
     # On WSL, PATH contains /mnt/c/... Windows entries; those are not mounted inside.
     path = [p for p in os.environ.get("PATH", "/usr/bin:/bin").split(":") if p and not p.startswith("/mnt/")]
@@ -260,6 +303,28 @@ def start_proxy(session: Path, hosts: list[str], ports: list[int]) -> list[subpr
             return procs
         time.sleep(0.05)
     die("socat failed to create the proxy socket")
+
+
+def start_forwards(session: Path, forwards: list[tuple[int, str, str]]) -> tuple[list[subprocess.Popen], list[tuple[int, str]]]:
+    """Host-side socat listeners for explicit per-project TCP or Unix-socket forwards."""
+    if not forwards:
+        return [], []
+    log = open(session / "forwards.err", "w")
+    procs, inside = [], []
+    for i, (listen, _display, socat_dst) in enumerate(forwards):
+        sock = session / "pub" / f"fwd-{i}.sock"
+        procs.append(subprocess.Popen(
+            [system_tool("socat"), f"UNIX-LISTEN:{sock},fork,mode=600", socat_dst],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+        ))
+        for _ in range(100):
+            if sock.exists():
+                break
+            time.sleep(0.05)
+        else:
+            die(f"socat failed to create forward socket for :{listen}")
+        inside.append((listen, f"{INSIDE_SESSION}/fwd-{i}.sock"))
+    return procs, inside
 
 
 def _tail(path: Path) -> str:
@@ -414,24 +479,34 @@ def run(argv: list[str]) -> int:
 
     cmd = argv or [os.environ.get("SHELL", "/bin/bash")]
     agent = os.path.basename(cmd[0])
+    project = project_root(config.get("projects", []))
+    grant = project_grant(config, project)
     network = config.get("network", {})
-    hosts = network.get("allow", []) + network.get("agents", {}).get(agent, [])
+    grant_net = grant.get("network", {})
+    hosts = list(dict.fromkeys(network.get("allow", []) + network.get("agents", {}).get(agent, []) + grant_net.get("allow", [])))
+    ports = list(dict.fromkeys(network.get("ports", [443]) + grant_net.get("ports", [])))
+    forwards = parse_forwards(config.get("forwards", []) + grant.get("forwards", []))
     # Notices go into the exit report: anything printed now would be wiped or garbled by a TUI.
     notes = []
     if agent not in SHELLS and agent not in network.get("agents", {}):
         notes.append(f"no [network.agents] entry for {agent!r}; only [network].allow was reachable")
+    if forwards:
+        notes.append("forwards: " + ", ".join(f"127.0.0.1:{listen} -> {target}" for listen, target, _ in forwards))
 
-    project = project_root(config.get("projects", []))
     cwd = os.path.realpath(os.getcwd())
+    grant_rw = existing(grant.get("read_write", []))
+    grant_ro = existing(grant.get("read_only", []))
+    extra_git_ro = [os.path.join(p, ".git") for p in grant_rw if os.path.lexists(os.path.join(p, ".git"))]
     # Things the host executes later stay read-only: the git metadata (its config and hooks run
     # in your shell prompt, editor and `git push`) and agent-sandbox itself.
     git_dir = os.path.join(project, ".git")
-    read_only = existing(config.get("read_only", [])) + [git_dir, str(ROOT)]
+    read_only = existing(config.get("read_only", [])) + grant_ro + [git_dir, *extra_git_ro, str(ROOT)]
     devices = configured_devices(config, read_only)
-    read_write = [(p, p) for p in existing(config.get("read_write", []))] + private_dirs(config.get("private", []))
+    read_write = [(p, p) for p in existing(config.get("read_write", [])) + grant_rw] + private_dirs(config.get("private", []))
     if os.path.commonpath([project, str(ROOT)]) in (project, str(ROOT)):
         notes.append(f"agent-sandbox's own directory {ROOT} overlaps the project, so it was read-only inside")
-    if copied := unshare_hardlinks(project):
+    copied = unshare_hardlinks(project) + sum(unshare_hardlinks(p) for p in grant_rw if os.path.isdir(p))
+    if copied:
         notes.append(f"replaced {copied} hard-linked files in the project with copies (e.g. a venv linked to uv's cache), "
                      "so the sandbox could not change the files they were linked to")
 
@@ -442,14 +517,20 @@ def run(argv: list[str]) -> int:
     token = secrets.token_hex(16)
     (session / "pub" / "token").write_text(token + "\n")
 
-    env = sandbox_env(config, token, backend)
+    pass_env = config.get("pass_env", []) + grant.get("pass_env", [])
+    tcp_ports = list(dict.fromkeys(config.get("tcp_connect_ports", []) + grant.get("tcp_connect_ports", []) + [f[0] for f in forwards]))
+    env = sandbox_env(pass_env, token, backend)
     if verbose:
         env["AGENT_SANDBOX_VERBOSE"] = "1"
     git_start = report.git_snapshot(project)
     started = time.time()
-    pass_fds, proxy, status_r, code, platform = (), [], None, None, None
+    pass_fds, host_procs, status_r, code, platform = (), [], None, None, None
     try:
-        proxy = start_proxy(session, hosts, network.get("ports", [443]))
+        host_procs = start_proxy(session, hosts, ports)
+        fwd_procs, sandbox_forwards = start_forwards(session, forwards)
+        host_procs += fwd_procs
+        if sandbox_forwards:
+            env["AGENT_SANDBOX_FORWARDS"] = json.dumps(sandbox_forwards)
         try:
             seccomp_policy.compile_bpf(str(session / "pub" / "agent-seccomp.bpf"), agent=True)
             if backend == "bwrap":
@@ -467,7 +548,7 @@ def run(argv: list[str]) -> int:
                 "AGENT_SANDBOX_LANDLOCK": "1",
                 "AGENT_SANDBOX_LANDLOCK_RO": os.pathsep.join(dirs + read_only + [INSIDE_DIR]),
                 "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join([*PRIVATE_TMP, "/dev", "/proc", HOME, project, *(dst for _, dst in read_write), *devices]),
-                "AGENT_SANDBOX_LANDLOCK_PORTS": os.pathsep.join(str(p) for p in config.get("tcp_connect_ports", [])),
+                "AGENT_SANDBOX_LANDLOCK_PORTS": os.pathsep.join(str(p) for p in tcp_ports),
             })
             command = bwrap_command(cmd, cwd, project, read_write, read_only, devices, session, pass_fds[0])
         else:
@@ -489,9 +570,9 @@ def run(argv: list[str]) -> int:
             except KeyboardInterrupt:
                 continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
     finally:
-        for proc in proxy:
+        for proc in host_procs:
             proc.send_signal(signal.SIGTERM)
-        for proc in proxy:
+        for proc in host_procs:
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -501,11 +582,29 @@ def run(argv: list[str]) -> int:
             if status_r is not None:
                 with os.fdopen(status_r) as status:
                     landlock = json.loads(status.read() or "{}").get("landlock", landlock)
+            isolation = {
+                "landlock": landlock,
+                "seccomp": ("libseccomp BPF via bwrap" if backend == "bwrap" else "OCI profile in the gVisor Sentry") + "; no Unix sockets for the agent",
+            }
+            if grant:
+                parts = []
+                if grant_ro:
+                    parts.append(f"{len(grant_ro)} read-only")
+                if grant_rw:
+                    parts.append(f"{len(grant_rw)} read-write")
+                if grant.get("pass_env"):
+                    parts.append(f"env {', '.join(grant['pass_env'])}")
+                if grant_net.get("allow"):
+                    parts.append(f"hosts {', '.join(grant_net['allow'])}")
+                if parts:
+                    isolation["project grants"] = "; ".join(parts)
+            if forwards:
+                isolation["forwards"] = ", ".join(f"127.0.0.1:{listen} -> {target}" for listen, target, _ in forwards)
             try:
                 r = report.build(
                     agent=agent, command=cmd, backend=backend, platform=platform, project=project, started=started,
-                    exit_code=128 - code if code < 0 else code, allow=hosts, ports=network.get("ports", [443]),
-                    isolation={"landlock": landlock, "seccomp": ("libseccomp BPF via bwrap" if backend == "bwrap" else "OCI profile in the gVisor Sentry") + "; no Unix sockets for the agent"},
+                    exit_code=128 - code if code < 0 else code, allow=hosts, ports=ports,
+                    isolation=isolation,
                     config_path=USER_CONFIG, access_log=session / "access.log", git_start=git_start, notes=notes)
                 path = report.save(r, session / "access.log")
                 print("\n".join(report.summary(r, path)), file=sys.stderr)
