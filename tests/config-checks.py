@@ -14,6 +14,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -100,6 +101,39 @@ with tempfile.TemporaryDirectory(prefix="agent-sandbox-config-test-") as tmp:
                   mod.project_root([str(tmp)]) == str(proj))
         finally:
             os.chdir(cwd)
+
+    # --- per-agent table helpers (per-agent read_write/read_only/pass_env scoping)
+    for label, mod in (("linux", linux), ("windows", windows)):
+        check(f"{label}: agent_list returns the list for a known key",
+              mod.agent_list({"read_write": ["/a", "/b"]}, "read_write", "x") == ["/a", "/b"])
+        check(f"{label}: agent_list defaults to [] for a missing key",
+              mod.agent_list({}, "pass_env", "x") == [])
+        check(f"{label}: agent_list refuses a non-list value",
+              dies(lambda: mod.agent_list({"pass_env": "TERM"}, "pass_env", "x")))
+        check(f"{label}: agent_list refuses a non-string element",
+              dies(lambda: mod.agent_list({"read_only": ["/a", 42]}, "read_only", "x")))
+        check(f"{label}: path_list refuses a non-list value",
+              dies(lambda: mod.path_list("/a", "read_write")))
+        check(f"{label}: path_list accepts a list of strings",
+              mod.path_list(["/a"], "read_write") == ["/a"])
+
+# --- the bundled default configs keep the per-agent scoping invariants
+for label, rel in (("linux", "config/config.toml"), ("windows", "config/config.windows.toml")):
+    cfg = tomllib.load(open(REPO / rel, "rb"))
+    agents = cfg.get("agent", {})
+    check(f"{label} default config: agent tables use only known keys with string lists",
+          bool(agents) and all(set(t) <= {"pass_env", "read_write", "read_only"} for t in agents.values())
+          and all(isinstance(v, list) and all(isinstance(x, str) for x in v)
+                  for t in agents.values() for v in t.values()))
+    check(f"{label} default config: no agent variable or API-key wildcard in the global pass_env",
+          not any(p in cfg.get("pass_env", []) for p in
+                  ("*_API_KEY", "*_API_BASE", "AMP_*", "AIDER_*", "OPENHANDS_*", "CODEX_*", "VIBE_*", "MISTRAL_*")))
+    check(f"{label} default config: raw.githubusercontent.com is allowlisted for no agent",
+          all("raw.githubusercontent.com" not in hosts
+              for hosts in cfg.get("network", {}).get("agents", {}).values()))
+    global_rw = set(cfg.get("read_write", []))
+    check(f"{label} default config: no agent state directory in the global read_write",
+          not any(p in global_rw for t in agents.values() for p in t.get("read_write", [])))
 
 print("FAIL" if failures else "all ok", f"({failures} failures)" if failures else "")
 sys.exit(1 if failures else 0)

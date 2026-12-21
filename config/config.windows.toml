@@ -14,22 +14,20 @@
 # or ~/Downloads is never made writable. Your home directory itself is not accepted.
 projects = ["~/src"]
 
-# Read-write: agent state, caches and logs.
-read_write = [
-  "~/.config/amp",              # Amp settings; its sensitive files are pinned read-only below
-  "~/.local/share/amp",         # Amp credentials and state
-  "~/.aider",                   # Aider caches and history
-  "~/.openhands",               # OpenHands settings and conversations
-  "~/.codex",                   # OpenAI Codex CLI state, auth and history
-  "~/.vibe",                    # Mistral Vibe CLI state, logs and history
-]
+# Read-write: paths every session may write, on top of the project. Agent state
+# directories are deliberately NOT here: each agent's directories live in its own
+# [agent."<name>"] table below, so a session only sees the state of the agent it runs
+# (one agent cannot read another agent's credentials or tamper with its config), and a
+# plain shell gets none of them.
+read_write = []
 # Package caches are deliberately NOT listed above. The launcher points UV_CACHE_DIR and
 # npm_config_cache at a sandbox-only directory (state/cache) instead: host uv hardlinks
 # cached files into your venvs and npx executes from the npm cache, so a shared cache lets
 # the agent plant code the host runs later. Do not add the host caches here.
 
 # Read-only: agent binaries, toolchains, and configuration the agent must not modify.
-# A read-only path inside a read-write one wins.
+# A read-only path inside a read-write one wins. Pins for files inside an agent's own
+# state directory live in that agent's table below.
 read_only = [
   "C:/Program Files",           # system-wide toolchains (Git, Node.js, ...), like /usr on Linux
   "C:/Program Files (x86)",
@@ -43,31 +41,16 @@ read_only = [
   # builds must download crates), "~/go", "C:/ProgramData/chocolatey".
   "~/.gitconfig",
   "~/.config/git",
-  "~/.config/amp/plugins",      # the sandbox guard lives here
-  "~/.config/amp/AGENTS.md",
-  "~/.config/amp/settings.json",
-  "~/.config/amp/settings.jsonc",
   "~/.config/agent-sandbox",    # this file
-  "~/.aider.conf.yml",
-  "~/.openhands/hooks.json",
-  "~/.openhands/skills",
-  "~/.codex/AGENTS.md",         # keep Codex guidance and config immutable
-  "~/.codex/AGENTS.override.md",
-  "~/.codex/config.toml",
-  "~/.codex/hooks.json",
-  "~/.vibe/AGENTS.md",          # keep Mistral Vibe guidance and config immutable
-  "~/.vibe/hooks.toml",
-  "~/.vibe/config.toml",
-  "~/.vibe/config.d",
 ]
 
 # Environment variables passed into the sandbox (glob patterns, case-insensitive). Everything
 # else is dropped except what Windows programs need to start (SystemRoot, PATH, USERPROFILE...).
+# Keep this list to variables every session may see; agent-specific variables (API keys and
+# friends) live in the per-agent tables below.
 pass_env = [
   "TERM", "COLORTERM", "TERM_PROGRAM", "WT_SESSION", "LANG", "TZ",
   "EDITOR", "VISUAL", "NO_COLOR", "FORCE_COLOR",
-  "AMP_*", "*_API_KEY", "*_API_BASE", "AIDER_*", "LLM_*", "OPENHANDS_*", "LITELLM_*",
-  "CODEX_*", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "VIBE_*", "MISTRAL_*",
 ]
 
 [network]
@@ -90,15 +73,71 @@ allow = []
 amp = ["ampcode.com", "*.ampcode.com", "authapi.ampcode.com"]  # exact name for pinned mode
 aider = [
   "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
-  "api.deepseek.com", "pypi.org", "raw.githubusercontent.com",
+  "api.deepseek.com", "pypi.org",
 ]
 openhands = [
   "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
-  "llm-proxy.app.all-hands.dev", "app.all-hands.dev", "raw.githubusercontent.com",
+  "llm-proxy.app.all-hands.dev", "app.all-hands.dev",
 ]
 codex = ["api.openai.com", "auth.openai.com", "chatgpt.com"]
 vibe = ["api.mistral.ai", "console.mistral.ai", "chat.mistral.ai"]
 # `agent-sandbox` with no command (or cmd/powershell) opens a shell with only [network].allow.
+# raw.githubusercontent.com is deliberately not allowlisted for any agent: it serves
+# attacker-controllable content and is an exfiltration channel.
+
+# Per-agent grants, keyed by the same command basename as [network.agents] above (the
+# command's name without extension, lowercased). Each table can list read_write paths,
+# read_only pins and pass_env patterns; all of them compose as a union with the global
+# lists above and any per-project grant. Agent state directories live HERE, not in the
+# global read_write: a session mounts only the state of the agent it runs, so one agent
+# cannot read another agent's credentials or tamper with its config, and a plain shell
+# gets none of these directories or variables. Pins inside an agent's read_write directory
+# fail closed at launch if the file does not exist yet on the host (create it by running
+# the tool once outside the sandbox).
+[agent."amp"]
+read_write = [
+  "~/.config/amp",              # Amp settings; its sensitive files are pinned below
+  "~/.local/share/amp",         # Amp credentials and state
+]
+read_only = [
+  "~/.config/amp/plugins",      # the sandbox guard lives here
+  "~/.config/amp/AGENTS.md",
+  "~/.config/amp/settings.json",
+  "~/.config/amp/settings.jsonc",
+]
+pass_env = ["AMP_*"]
+
+[agent."aider"]
+read_write = ["~/.aider"]
+read_only = ["~/.aider.conf.yml"]
+# Aider talks to arbitrary providers, so it receives the API-key wildcards; every other
+# agent gets only its own variables.
+pass_env = ["AIDER_*", "LLM_*", "LITELLM_*", "*_API_KEY", "*_API_BASE"]
+
+[agent."openhands"]
+read_write = ["~/.openhands"]
+read_only = ["~/.openhands/hooks.json", "~/.openhands/skills"]
+pass_env = ["OPENHANDS_*", "LLM_*", "LITELLM_*", "*_API_KEY", "*_API_BASE"]
+
+[agent."codex"]
+read_write = ["~/.codex"]
+read_only = [
+  "~/.codex/AGENTS.md",         # keep Codex guidance and config immutable
+  "~/.codex/AGENTS.override.md",
+  "~/.codex/config.toml",
+  "~/.codex/hooks.json",
+]
+pass_env = ["CODEX_*", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID"]
+
+[agent."vibe"]
+read_write = ["~/.vibe"]
+read_only = [
+  "~/.vibe/AGENTS.md",          # keep Mistral Vibe guidance and config immutable
+  "~/.vibe/hooks.toml",
+  "~/.vibe/config.toml",
+  "~/.vibe/config.d",
+]
+pass_env = ["VIBE_*", "MISTRAL_*"]
 
 # Per-project grants, matched by the resolved git root (kept here, never inside a repo).
 # In pinned mode, [[project."...".forwards]] opens direct TCP egress to a remote or LAN

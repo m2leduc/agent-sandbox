@@ -35,10 +35,15 @@ atexit.register(lambda: (shutil.rmtree(work, onexc=lambda f, p, e: (os.chmod(p, 
                          host_marker.unlink(missing_ok=True)))
 subprocess.run(["git", "init", "-q", str(project)], check=True)
 (work / "real").mkdir()
-(work / "real" / "fakeagent.cmd").write_text("@echo off\r\necho REAL-AGENT-RAN\r\n")
+(work / "real" / "fakeagent.cmd").write_text(
+    "@echo off\r\necho REAL-AGENT-RAN\r\n"
+    f"if not exist \"{work / 'agent-rw'}\" echo NO-AGENT-DIRS\r\n")  # fakeagent has no [agent] table
 (work / "shims").mkdir()
 (work / "state-rw" / "plugins").mkdir(parents=True)  # like ~/.config/amp with its plugins pinned
 (work / "state-rw" / "plugins" / "guard.ts").write_text("guard")
+(work / "agent-rw").mkdir()                           # granted only to [agent."node"] below
+(work / "agent-ro").mkdir()
+(work / "agent-ro" / "data.txt").write_text("agent-ro-ok")
 shutil.copy(REPO / "hooks" / "shims" / "require-sandbox.cmd", work / "shims" / "fakeagent.cmd")
 (project / "guard.mjs").write_text(textwrap.dedent("""\
     const mod = await import(process.argv[2]);
@@ -54,6 +59,7 @@ os.environ.update({
     "PATH": f"{work / 'shims'};{work / 'real'};{os.environ['PATH']}",
     "AGENT_SANDBOX_SMOKE_SECRET": "must-not-pass",
     "SMOKE_PROJECT_VAR": "granted-by-project",
+    "SMOKE_AGENT_VAR": "granted-by-agent",
 })
 
 
@@ -72,6 +78,11 @@ def write_config(mode: str) -> None:
         [project.{json.dumps(project.as_posix())}]
         read_only = {json.dumps([(work / "shared-ro").as_posix()])}
         pass_env = ["SMOKE_PROJECT_VAR"]
+
+        [agent."node"]
+        read_write = {json.dumps([(work / "agent-rw").as_posix()])}
+        read_only = {json.dumps([(work / "agent-ro").as_posix()])}
+        pass_env = ["SMOKE_AGENT_VAR"]
         """))
 
 
@@ -130,6 +141,12 @@ expect("project read_only grant is readable", 0, node(can(str(shared_ro / "data.
 expect("project read_only grant is not writable", 1, node(can(str(shared_ro / "w.txt"), "write")))
 expect("project pass_env grant passes through", 0, node("process.exit(process.env.SMOKE_PROJECT_VAR === 'granted-by-project' ? 0 : 1)"))
 expect("read-write config paths are writable", 0, node(can(str(work / "state-rw" / "x.txt"), "write")))
+expect("per-agent read_write is writable", 0, node(can(str(work / "agent-rw" / "x.txt"), "write")))
+expect("per-agent read_only is readable", 0, node(can(str(work / "agent-ro" / "data.txt"), "read")))
+expect("per-agent read_only is not writable", 1, node(can(str(work / "agent-ro" / "w.txt"), "write")))
+expect("per-agent pass_env passes through", 0, node("process.exit(process.env.SMOKE_AGENT_VAR === 'granted-by-agent' ? 0 : 1)"))
+expect("a command without an agent table gets no agent directories",
+       lambda r: "NO-AGENT-DIRS" in r.stdout, sandbox("fakeagent"))
 expect("a read-only path inside a read-write one stays read-only", 1, node(can(str(work / "state-rw" / "plugins" / "guard.ts"), "write")))
 expect("... and can't be renamed away", 1, node(
     f"try{{require('fs').renameSync({json.dumps(str(work / 'state-rw' / 'plugins'))},{json.dumps(str(work / 'state-rw' / 'moved'))});process.exit(0)}}"

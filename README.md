@@ -233,13 +233,30 @@ during setup; the launcher otherwise fails closed rather than run a degraded ses
 
 Per-agent settings are keyed by the **basename of the command as you invoke it**: running
 `agent-sandbox agy` selects `[network.agents] agy` and `[agent."agy"]`, and the launch
-shim must be named `agy` too. Hosts, ports and env patterns **compose as a union** —
-global list + per-agent table + per-project grant, deduplicated; TOML tables do not
-override or inherit from each other (the deny list is the exception mechanism: it wins).
-Environment pass-through is default-deny against the host environment with shell
+shim must be named `agy` too. Hosts, ports, env patterns and path lists **compose as a
+union** — global list + per-agent table + per-project grant, deduplicated; TOML tables do
+not override or inherit from each other (the deny list is the exception mechanism: it
+wins). Environment pass-through is default-deny against the host environment with shell
 wildcards: only matched variables pass, plus the launcher's own session variables
-(`HOME`, `PATH`, `*_PROXY`, `AGENT_SANDBOX_*`). Per-agent env lives in
-`[agent."<basename>"] pass_env = [...]`. Inside:
+(`HOME`, `PATH`, `*_PROXY`, `AGENT_SANDBOX_*`). A `[agent."<basename>"]` table accepts
+three keys:
+
+- `pass_env = [...]` — environment patterns for this agent only.
+- `read_write = [...]` — extra writable paths for this agent only.
+- `read_only = [...]` — extra read-only pins for this agent only.
+
+The bundled default configs put each agent's **state directories in its own table**
+(`~/.vibe` under `[agent."vibe"]`, `~/.codex` under `[agent."codex"]`, and so on) and
+keep the global `read_write` empty, so a session mounts only the state of the agent it
+runs: one agent cannot read another agent's credentials or tamper with its config, and a
+plain shell (`agent-sandbox` with no command) gets none of these directories or
+variables. **This is a behavior change from earlier versions**, which mounted every
+agent's state directory in every session: run `agent-sandbox <agent>` per agent (the
+launch shims do this for you) rather than starting a shell and running tools inside it.
+Agent-specific environment variables (API keys) likewise moved from the global
+`pass_env` into the per-agent tables. Pins inside an agent's `read_write` directory fail
+closed at launch when the file does not exist yet on the host — create it by running the
+tool once outside the sandbox. Inside:
 
 - Only the project is writable: the nearest directory above the current one that has a
   `.git`. Outside a git repository the launcher refuses to start (run `git init` first), so
@@ -269,12 +286,13 @@ wildcards: only matched variables pass, plus the launcher's own session variable
     `~/.cache/agent-sandbox/home` instead of the host's. The host runs code from these
     caches: uv hard-links cached files into every venv, and `npx` runs packages from
     `~/.npm/_npx`. Don't move them to `read_write`.
-  - **Hard-linked project files are copied first.** A venv that uv created on the host is
+  - **Hard-linked files are copied first.** A venv that uv created on the host is
     hard-linked to uv's cache, and pnpm links `node_modules` to its store. A write to such a
-    file inside would change the cache for every host venv, so the launcher replaces
-    project files that have other hard links with copies before each session (the report
-    says how many). This walks the project at every launch and the copies use disk space.
-    Setting `UV_LINK_MODE=copy` on the host avoids both.
+    file inside would change the cache for every host venv, so the launcher replaces files
+    with other hard links by copies before each session, in the project and in every
+    per-project and per-agent read-write root (the report says how many). This walks those
+    trees at every launch and the copies use disk space. Global `read_write` roots are not
+    walked (see Known gaps). Setting `UV_LINK_MODE=copy` on the host avoids both.
 - Environment variables are an allowlist. `GITHUB_TOKEN`, `AWS_*`, SSH agent sockets, and
   WSL interop (`/run/WSL`, `/mnt/c`, Windows `PATH` entries) are not passed through.
 - Amp self-update is disabled (`AMP_SKIP_UPDATE_CHECK=1`) because its binary is mounted
@@ -466,10 +484,24 @@ when host-kernel isolation matters more than speed.
   sits inside a read-write directory: missing pins are otherwise skipped, and the agent
   could create the file inside the sandbox for the host tool to load later (hooks, MCP
   servers, guard plugins). Agent-state directories (`~/.vibe`, `~/.codex`, `~/.openhands`,
-  `~/.config/amp`) are read-write, so any of your tools' config or extensibility paths that
-  are NOT listed in `read_only` — e.g. `~/.vibe/skills`, `~/.codex/skills`,
+  `~/.config/amp`) are read-write **for the agent that owns them** (per-agent tables in the
+  default config), so any of the running tool's config or extensibility paths that are NOT
+  listed in that agent's `read_only` — e.g. `~/.vibe/skills`, `~/.codex/skills`,
   `~/.openhands/settings.json` — can be created or modified by the agent and loaded by the
-  host tool later. Pin what you use.
+  host tool later. Pin what you use, in the agent's own table.
+- **Hard-link unsharing does not walk global `read_write` roots.** A file there that the
+  host already hard-linked elsewhere stays linked, and a write inside would change the
+  other link's content too; keep global `read_write` empty (the default) or accept this.
+  The agent cannot create new cross-links itself on the bwrap backend: the kernel refuses
+  hard links across mount points even when they bind the same filesystem (`linkat` returns
+  EXDEV; every grant is its own mount — verified on kernel 6.6), so read-only pins nested
+  inside read-write roots cannot be bypassed with hard links created during a session.
+- **Single-user machine assumption.** The loopback proxies are unauthenticated: on Linux,
+  Squid's loopback port requires no client certificate from the bridge, and on Windows the
+  AllowlistProxy has no authentication and no connection limit. Any other local process —
+  or user, on a multi-user host — can connect through them to reach allowlisted hosts and
+  pollute the session logs. This project does not claim multi-user or enterprise-grade
+  isolation; run it on a machine where you are the only user.
 - **Git repositories the agent creates inside the project are still untrusted.** Git
   runs a repository's config in whatever directory you run it, so `cd`-ing into a
   directory the agent made into a repository (or a bare repository) runs its
@@ -549,10 +581,16 @@ as AppArmor and WSL2 Landlock verification live in the install notes above.
 - **CLI-specific caps.** Vibe's `outside_workdir = "deny"`, `--max-turns`, `--max-price`
   and equivalents for other CLIs are user-side config (`~/.vibe/config.toml` etc.), not
   launcher-enforced; the guard hooks already deny all tool calls outside the sandbox.
-  Per-agent env now exists as `[agent."<basename>"] pass_env = [...]` (union with the
-  global list and per-project grants; see Configuration).
+  Per-agent grants exist as `[agent."<basename>"]` tables with `pass_env`, `read_write`
+  and `read_only` keys (union with the global lists and per-project grants; see
+  Configuration).
 - **Domain fronting.** Neither detected nor enforced: SNI/Host matching inside the tunnel
   remains unenforced (see the known gaps above).
+- **Per-project private caches.** The `private` store (`~/.cache/agent-sandbox/home`) is
+  shared by all projects, so one project's session can poison a cache that another
+  project's session later uses. Per-project stores keyed by the resolved git root would
+  stop that; not implemented — the mount must stay at the same path inside while the
+  backing directory becomes project-dependent.
 
 ## Windows
 
@@ -640,6 +678,11 @@ window size and resize events.
   entries.
 - When MXC 1.0.0 fails to create a container, it leaves an empty
   `%LOCALAPPDATA%\Packages\sandbox.{guid}` folder behind. Successful runs leave nothing.
+- Proxy mode's loopback ingress relies on MXC/WFP scoping the container to the proxy port
+  only; the AllowlistProxy itself has no authentication and no connection limit (see Known
+  gaps — single-user machine assumption). `agent-sandbox doctor` reports whether your
+  build supports the loopback proxy; `tests\smoke-windows.py` exercises the proxy's rules
+  but does not yet probe that other loopback ports stay unreachable from inside.
 
 Tested on Windows 11 Home 26H2 build 26300.9457 with MXC 1.0.0 (`base-container` tier, no
 loopback proxy support): every check in `tests\smoke-windows.py` passed in `pinned` mode,

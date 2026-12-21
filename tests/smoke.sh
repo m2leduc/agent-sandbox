@@ -15,8 +15,9 @@ trap 'for p in "${fwd_pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work" 
 touch "/tmp/$marker.host" "/var/tmp/$marker.host"
 mkdir -p "$HOME/.cache/$marker" && touch "$HOME/.cache/$marker/host"
 mkdir -p "$home_pin" && echo pin >"$home_pin/data.txt"
-mkdir "$work/project" "$work/plain" "$work/shared-ro" && git -C "$work/project" init -q
+mkdir "$work/project" "$work/plain" "$work/shared-ro" "$work/agent-rw" "$work/agent-ro" && git -C "$work/project" init -q
 echo "shared-ok" >"$work/shared-ro/data.txt"
+echo "agent-ro-ok" >"$work/agent-ro/data.txt"
 # Host-side dummy TCP and Unix-socket servers (simulating host/Docker PostgreSQL) plus one unforwarded TCP port.
 python3 - "$work/tcp.port" "$work/blocked.port" "$work/pg.sock" <<'EOF' &
 import os, socket, sys, threading
@@ -64,6 +65,8 @@ read_only = ["$work/shared-ro"]
 pass_env = ["SMOKE_PROJECT_VAR"]
 [agent."sh"]
 pass_env = ["SMOKE_AGENT_VAR"]
+read_write = ["$work/agent-rw"]
+read_only = ["$work/agent-ro"]
 [[project."$work/project".forwards]]
 listen = 15432
 target = "127.0.0.1:$tcp_host_port"
@@ -178,6 +181,16 @@ expect "the exit report's git calls don't run a submodule's config" 1 sh -c "'$s
 # An exact host in both allow and deny is a config error.
 sed 's/^deny = .*/deny = ["example.com"]/' "$work/config.toml" >"$work/config-conflict.toml"
 expect "allow+deny conflict refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-conflict.toml' '$sandbox' -- true </dev/null"
+# A per-agent read-only pin that does not exist yet inside the agent's read-write root.
+python3 - "$work/config.toml" "$work/config-missing-pin.toml" "$work" <<'EOF'
+import sys
+src, dst, work = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(src).read()
+old = f'read_only = ["{work}/agent-ro"]'
+assert old in text, "agent read_only line not found in smoke config"
+open(dst, "w").write(text.replace(old, f'read_only = ["{work}/agent-ro", "{work}/agent-rw/missing-pin"]'))
+EOF
+expect "a missing per-agent pin inside the agent's read_write refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-missing-pin.toml' '$sandbox' -- true </dev/null"
 
 backends=(bwrap)
 command -v runsc >/dev/null && backends+=(gvisor)
@@ -189,6 +202,9 @@ for backend in "${backends[@]}"; do
 	expect "project read_only grant is readable and not writable" 0 inside "grep -qx shared-ok '$work/shared-ro/data.txt' && ! touch '$work/shared-ro/w'"
 	expect "project pass_env grant passes through" 0 inside "[ \"\$SMOKE_PROJECT_VAR\" = granted-by-project ]"
 	expect "per-agent pass_env passes through" 0 inside "[ \"\$SMOKE_AGENT_VAR\" = granted-by-agent ]"
+	expect "per-agent read_write is writable" 0 inside "touch '$work/agent-rw/x'"
+	expect "per-agent read_only is readable and not writable" 0 inside "grep -qx agent-ro-ok '$work/agent-ro/data.txt' && ! touch '$work/agent-ro/w'"
+	expect "a command without an agent table gets no agent directories" 0 "$sandbox" --backend "$backend" -- bash -c "test ! -e '$work/agent-rw' && test ! -e '$work/agent-ro'" </dev/null
 	expect "unlisted env var does not pass through" 0 inside "[ -z \"\$SMOKE_DENIED_VAR\" ]"
 	expect "TCP forward reaches host port via sandbox loopback" 0 inside "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", 15432), 5); assert s.recv(32) == b\"PG-TCP-OK\\n\"'"
 	expect "Unix socket forward reaches host socket via sandbox loopback" 0 inside "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", 15433), 5); assert s.recv(32) == b\"PG-UNIX-OK\\n\"'"

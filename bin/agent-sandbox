@@ -87,6 +87,15 @@ def configured_devices(config: dict, read_only: list[str]) -> list[str]:
     _, system_ro = system_dirs()
     policies = [(key, p) for key in ("private", "read_only", "read_write") for p in config.get(key, [])]
     policies += [("read_only", p) for p in system_ro + read_only + [INSIDE_DIR]]
+    # Per-agent tables grant paths too; a device must not overlap those either.
+    agents = config.get("agent", {})
+    if isinstance(agents, dict):
+        for table in agents.values():
+            if isinstance(table, dict):
+                for key in ("read_write", "read_only"):
+                    value = table.get(key, [])
+                    if isinstance(value, list):
+                        policies += [(key, p) for p in value if isinstance(p, str)]
     for path in devices:
         # No aliases: the source and destination must identify the same exact node, and
         # policy comparisons must not be bypassed through a symlink.
@@ -198,10 +207,28 @@ def project_grant(config: dict, project: str) -> dict:
 
 
 def host_list(value, what: str) -> list[str]:
-    """Validates a config host list (allow/deny entries) into a list of strings."""
+    """Validates a config list (hosts, env patterns) into a list of strings."""
     if not isinstance(value, list) or any(not isinstance(h, str) for h in value):
-        die(f"{what} must be an array of host strings")
+        die(f"{what} must be an array of strings")
     return value
+
+
+def path_list(value, what: str) -> list[str]:
+    """Validates a config path list (read_write/read_only/private) into a list of strings."""
+    if not isinstance(value, list) or any(not isinstance(p, str) for p in value):
+        die(f"{what} must be an array of path strings")
+    return value
+
+
+def agent_list(agent_grant: dict, key: str, agent: str) -> list[str]:
+    """One array-of-strings key (pass_env/read_write/read_only) from the per-agent table."""
+    value = agent_grant.get(key, [])
+    if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+        die(f"[agent.{agent!r}] {key} must be an array of strings")
+    return value
+
+
+AGENT_KEYS = frozenset({"pass_env", "read_write", "read_only"})
 
 
 def parse_forwards(raw: list) -> list[tuple[int, str, str]]:
@@ -729,6 +756,10 @@ def run(argv: list[str]) -> int:
     forwards = parse_forwards(config.get("forwards", []) + grant.get("forwards", []))
     # Notices go into the exit report: anything printed now would be wiped or garbled by a TUI.
     notes = []
+    unknown_agent_keys = sorted(set(agent_grant) - AGENT_KEYS)
+    if unknown_agent_keys:
+        notes.append(f"unknown key(s) in [agent.{agent!r}] ignored: {', '.join(unknown_agent_keys)}"
+                     f" (known: {', '.join(sorted(AGENT_KEYS))})")
     if agent not in SHELLS and agent not in network.get("agents", {}):
         notes.append(f"no [network.agents] entry for {agent!r}; only [network].allow was reachable")
     if forwards:
@@ -749,23 +780,31 @@ def run(argv: list[str]) -> int:
                            "proxy bridges could be hijacked to regain socket(AF_UNIX)")
 
     cwd = os.path.realpath(os.getcwd())
-    grant_rw = existing(grant.get("read_write", []))
-    grant_ro = existing(grant.get("read_only", []))
-    config_rw = existing(config.get("read_write", []))
+    grant_rw = existing(path_list(grant.get("read_write", []), "project read_write"))
+    grant_ro = existing(path_list(grant.get("read_only", []), "project read_only"))
+    config_rw = existing(path_list(config.get("read_write", []), "read_write"))
+    # Per-agent tables scope state directories to the agent that owns them: a session only
+    # sees the read_write/read_only paths of the agent it runs (plus the global and
+    # per-project lists), so one agent cannot read another agent's credentials or tamper
+    # with its config, and a plain shell gets none of them.
+    agent_rw = existing(agent_list(agent_grant, "read_write", agent))
+    agent_ro = existing(agent_list(agent_grant, "read_only", agent))
     # Things the host executes later stay read-only: the git metadata of every read-write root
     # (its config and hooks run in your shell prompt, editor and `git push`), agent-sandbox
     # itself, and its config. A symlinked .git is refused (see git_metadata_dirs).
     git_dir = os.path.join(project, ".git")
-    extra_git_ro = git_metadata_dirs(grant_rw + config_rw)
-    read_only = (existing(config.get("read_only", [])) + grant_ro
+    extra_git_ro = git_metadata_dirs(grant_rw + config_rw + agent_rw)
+    read_only = (existing(path_list(config.get("read_only", []), "read_only")) + grant_ro + agent_ro
                  + [git_dir, *extra_git_ro, str(ROOT)] + existing([str(USER_CONFIG)]))
     devices = configured_devices(config, read_only)
-    read_write = [(p, p) for p in config_rw + grant_rw] + private_dirs(config.get("private", []))
+    read_write = [(p, p) for p in config_rw + grant_rw + agent_rw] + private_dirs(path_list(config.get("private", []), "private"))
     # A configured read-only path that does not exist yet is skipped by existing() — but when
     # it sits inside a read-write root the agent can create it inside the sandbox, and the
     # host tool loads it later (hooks, MCP servers, guard plugins). Fail closed instead.
-    missing = creatable_pins(list(config.get("read_only", [])) + list(grant.get("read_only", [])),
-                             config_rw + grant_rw + [project])
+    missing = creatable_pins(list(path_list(config.get("read_only", []), "read_only"))
+                             + list(path_list(grant.get("read_only", []), "project read_only"))
+                             + agent_list(agent_grant, "read_only", agent),
+                             config_rw + grant_rw + agent_rw + [project])
     if missing:
         die("configured read-only path(s) do not exist yet but are inside a read-write directory, so the "
             "agent could create them inside the sandbox (missing pins are skipped):\n"
@@ -781,10 +820,10 @@ def run(argv: list[str]) -> int:
     # write them); walking them would rewrite host state, and grant roots were not skipped.
     ro_git_dirs = frozenset((git_dir, *extra_git_ro))
     copied = unshare_hardlinks(project, ro_git_dirs) + sum(
-        unshare_hardlinks(p, ro_git_dirs) for p in grant_rw if os.path.isdir(p))
+        unshare_hardlinks(p, ro_git_dirs) for p in grant_rw + agent_rw if os.path.isdir(p))
     if copied:
-        notes.append(f"replaced {copied} hard-linked files in the project with copies (e.g. a venv linked to uv's cache), "
-                     "so the sandbox could not change the files they were linked to")
+        notes.append(f"replaced {copied} hard-linked files in the project and read-write grant roots with copies "
+                     "(e.g. a venv linked to uv's cache), so the sandbox could not change the files they were linked to")
 
     # mkdtemp directly in the runtime dir: a fixed-name intermediate directory in a
     # world-writable parent (plain /tmp when XDG_RUNTIME_DIR is unset) could be pre-created
@@ -798,14 +837,14 @@ def run(argv: list[str]) -> int:
     token = secrets.token_hex(16)
     (session / "pub" / "token").write_text(token + "\n")
 
-    # Env composition is a union, like hosts: global pass_env + project grant + the
-    # per-agent [agent."<basename>"] table. All of it is default-deny against the host
+    # Env composition is a union, like hosts and paths: global pass_env + project grant +
+    # the per-agent [agent."<basename>"] table. All of it is default-deny against the host
     # environment (fnmatch wildcards); the launcher's own session variables (HOME, PATH,
     # *_PROXY, AGENT_SANDBOX_*) are always injected on top.
     pass_env = list(dict.fromkeys(
         host_list(config.get("pass_env", []), "pass_env")
         + host_list(grant.get("pass_env", []), "project pass_env")
-        + host_list(agent_grant.get("pass_env", []), f"[agent.{agent!r}] pass_env")))
+        + agent_list(agent_grant, "pass_env", agent)))
     tcp_ports = list(dict.fromkeys(config.get("tcp_connect_ports", []) + grant.get("tcp_connect_ports", []) + [f[0] for f in forwards]))
     env = sandbox_env(pass_env, token, backend)
     if verbose:
@@ -911,6 +950,16 @@ def run(argv: list[str]) -> int:
                     parts.append(f"hosts {', '.join(grant_net['allow'])}")
                 if parts:
                     isolation["project grants"] = "; ".join(parts)
+            if agent_rw or agent_ro or agent_grant.get("pass_env"):
+                parts = []
+                if agent_ro:
+                    parts.append(f"{len(agent_ro)} read-only")
+                if agent_rw:
+                    parts.append(f"{len(agent_rw)} read-write")
+                if agent_grant.get("pass_env"):
+                    parts.append(f"env {', '.join(agent_grant['pass_env'])}")
+                if parts:
+                    isolation[f"agent grants [{agent}]"] = "; ".join(parts)
             if forwards:
                 isolation["forwards"] = ", ".join(f"127.0.0.1:{listen} -> {target}" for listen, target, _ in forwards)
             try:
