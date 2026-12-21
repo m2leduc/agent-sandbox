@@ -1,2 +1,25 @@
+# Python
 __pycache__/
+
+# Aider
+.aider*
+
+# AmpCode
 .amp/portals/*
+
+# OpenAI Codex CLI / Desktop
+.codex/
+.codex/*
+!.codex/config.toml
+
+# Mistral Vibe CLI
+.vibe/*
+!.vibe/config.toml
+!.vibe/skills/
+!.vibe/agents/
+!.vibe/prompts/
+
+# Shared / Local Secrets
+.env
+.env.*
+
