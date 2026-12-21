@@ -53,8 +53,12 @@ Notes on your assumptions:
   applied *after* bubblewrap builds the sandbox (that's what `sandbox_init.py` does).
   gVisor does not implement Landlock (it returns `ENOSYS`), and runsc can't start under
   Landlock. So there are two backends:
-  - **`bwrap` (default):** bubblewrap namespaces + seccomp + Landlock as an independent
-    second check of the same filesystem policy (it also catches a mistaken bind mount).
+  - **`bwrap` (default):** bubblewrap namespaces + seccomp + Landlock as a second check of
+    the filesystem policy. Landlock's rules are additive and follow the directory hierarchy
+    across mounts, so it independently enforces the policy only *outside* the read-write
+    roots: read-only pins nested inside a read-write parent (`$HOME`, the project) are
+    enforced by the read-only bind mount alone, and a launcher bug that bind-mounted one of
+    them read-write would not be caught by Landlock there.
   - **`gvisor`:** rootless runsc with an OCI spec that has the same mounts, the same
     seccomp policy (`--oci-seccomp`), and `--network=none --host-uds=open` (only to reach
     the proxy socket). Choose it when you want host-kernel attack surface reduction more
@@ -116,13 +120,12 @@ The proxy is stock software, not custom code:
   CA that exists only inside the session directory. The agent-facing hop stays plain
   HTTP `CONNECT` on the sandbox's own loopback: no agent ever sees or trusts this CA,
   so Antigravity, Claude, Codex, Vibe, Aider, OpenHands, etc. all work unchanged.
-- When squid is built with OpenSSL (Debian/Ubuntu: install `squid-openssl`),
-  `ssl_bump peek` reads the TLS SNI of each tunnel and `splice` keeps it end-to-end
-  encrypted (no CA is installed in any agent). The exit report then carries advisories:
-  `CONNECT` names whose SNI differs (domain fronting via a shared CDN) and tunnels that
-  carried no SNI. Without OpenSSL the proxy works as before, minus the advisories
-  (`agent-sandbox doctor` shows which build you have). Note that peek makes non-TLS
-  bytes inside a `CONNECT` tunnel fail — only HTTPS egress was ever intended.
+- Squid checks the `CONNECT` hostname only; the TLS SNI inside the tunnel is not
+  inspected. An `ssl_bump peek` used to be configured for that, but it never fired on
+  this TLS host hop (Squid 6 refuses `ssl-bump` on an `https_port` without
+  intercept/tproxy), so the dead directives were removed rather than left silently
+  inert. Domain fronting through an allowlisted name on a shared CDN is therefore
+  possible and undetected (see the known-gaps section).
 
 No standards body prescribes a specific proxy. [CoSAI](https://www.coalitionforsecureai.org/)
 (Coalition for Secure AI, under OASIS Open) describes the required properties in its
@@ -145,8 +148,8 @@ nono can still run *inside* this sandbox as an extra layer.
 
 ```sh
 sudo apt install bubblewrap python3 python3-seccomp squid socat git curl
-sudo apt install squid-openssl       # OpenSSL build of squid: enables the ssl_bump SNI
-                                     # advisories (replaces the stock gnutls build)
+sudo apt install squid-openssl       # OpenSSL build of squid (replaces the stock gnutls
+                                     # build); the proxy's TLS host hop is tested against it
 sudo systemctl disable --now squid   # agent-sandbox starts its own Squid per session
 # optional, for --backend gvisor (official apt repo):
 curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
@@ -167,8 +170,8 @@ Host notes:
 - **Verifying Landlock on WSL2:** securityfs is not mounted there, so
   `/sys/kernel/security/lsm` does not exist. Use `agent-sandbox doctor` (it probes the
   Landlock syscall directly) or `dmesg | grep -i landlock` ("landlock: Up and running").
-  Without `squid-openssl`, everything works except the SNI advisories — `doctor` shows
-  which squid build you have.
+  Landlock can be turned off with `landlock = false` in the config (escape hatch for a
+  kernel that errors during setup; the launcher otherwise fails closed).
 
 The launcher runs on the system `/usr/bin/python3` (3.11+, for `tomllib`) so it sees
 `python3-seccomp`. Every tool it runs (`bwrap`, `runsc`, `squid`, `socat`, `git`) is
@@ -224,7 +227,9 @@ On Linux, the launcher reads `AGENT_SANDBOX_CONFIG` if set, otherwise
 bundled `config/config.toml`. It does **not** merge configuration files or discover a
 workspace's config. This file holds the backend, read-only and read-write paths, device
 allowlist, environment pass-through, and network allowlist (global and per agent). Use
-the [session report](#session-reports) to tune it.
+the [session report](#session-reports) to tune it. `landlock = false` (top-level, bwrap
+backend only) disables the Landlock layer — an escape hatch for a kernel that errors
+during setup; the launcher otherwise fails closed rather than run a degraded session.
 
 Per-agent settings are keyed by the **basename of the command as you invoke it**: running
 `agent-sandbox agy` selects `[network.agents] agy` and `[agent."agy"]`, and the launch
@@ -481,10 +486,10 @@ when host-kernel isolation matters more than speed.
 - Allowlisted hosts are still exfiltration channels (for example `raw.githubusercontent.com`).
   The agent can also read the credentials it needs to run.
 - Squid checks the `CONNECT` hostname, not the TLS SNI inside the tunnel, so domain
-  fronting through an allowlisted name on a shared CDN is still *possible*; with an
-  OpenSSL squid, `ssl_bump peek` now *detects* it and the exit report carries an
-  advisory (detection, not enforcement — `bump` would require a CA trusted by every
-  agent). Plain `CONNECT` hostname checks also don't see the HTTP `Host` header.
+  fronting through an allowlisted name on a shared CDN is *possible and undetected*
+  (the `ssl_bump peek` that used to detect it never fired on this TLS host hop and was
+  removed; enforcement via `bump` would require a CA trusted by every agent's TLS
+  stack). Plain `CONNECT` hostname checks also don't see the HTTP `Host` header.
 - The pre-seccomp proxy relays run as the same UID as the agent. They are pure Python and
   never exec, with `PR_SET_DUMPABLE=0`, which makes `/proc/<pid>/mem` and `pidfd_getfd`
   require `CAP_SYS_PTRACE` even when yama `ptrace_scope` is 0 (an exec'd process cannot be
@@ -546,9 +551,8 @@ as AppArmor and WSL2 Landlock verification live in the install notes above.
   launcher-enforced; the guard hooks already deny all tool calls outside the sandbox.
   Per-agent env now exists as `[agent."<basename>"] pass_env = [...]` (union with the
   global list and per-project grants; see Configuration).
-- **Domain fronting enforcement.** Detection only (the ssl_bump peek advisory). Enforcement
-  via `ssl_bump bump` would require a CA trusted by every agent's TLS stack — declined for
-  compatibility; SNI/Host matching inside the tunnel remains unenforced.
+- **Domain fronting.** Neither detected nor enforced: SNI/Host matching inside the tunnel
+  remains unenforced (see the known gaps above).
 
 ## Windows
 

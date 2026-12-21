@@ -9,10 +9,12 @@ sandbox="$repo/bin/agent-sandbox"
 work=$(mktemp -d)
 marker="agent-sandbox-smoke-$$"
 private_store="$HOME/.cache/agent-sandbox/home/.cache/$marker"
+home_pin="$HOME/.agent-sandbox-smoke-ro"   # a read-only pin nested inside $HOME (a Landlock RW root)
 fwd_pids=()
-trap 'for p in "${fwd_pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work" /tmp/$marker.* /var/tmp/$marker.* "$HOME/.cache/$marker" "$private_store"' EXIT
+trap 'for p in "${fwd_pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$work" /tmp/$marker.* /var/tmp/$marker.* "$HOME/.cache/$marker" "$private_store" "$home_pin"' EXIT
 touch "/tmp/$marker.host" "/var/tmp/$marker.host"
 mkdir -p "$HOME/.cache/$marker" && touch "$HOME/.cache/$marker/host"
+mkdir -p "$home_pin" && echo pin >"$home_pin/data.txt"
 mkdir "$work/project" "$work/plain" "$work/shared-ro" && git -C "$work/project" init -q
 echo "shared-ok" >"$work/shared-ro/data.txt"
 # Host-side dummy TCP and Unix-socket servers (simulating host/Docker PostgreSQL) plus one unforwarded TCP port.
@@ -49,7 +51,7 @@ mkdir "$work/elsewhere" && git -C "$work/elsewhere" init -q   # a repository out
 cat >"$work/config.toml" <<EOF
 projects = ["$work/project"]
 read_write = []
-read_only = []
+read_only = ["~/.agent-sandbox-smoke-ro"]   # a pin nested inside $HOME, which Landlock grants RW wholesale
 private = ["~/.cache/$marker"]
 pass_env = ["TERM"]
 [network]
@@ -204,6 +206,7 @@ for backend in "${backends[@]}"; do
 	expect "private paths don't write to the host's directory" 1 test -e "$HOME/.cache/$marker/in"
 	expect "private paths persist across sessions" 0 inside "test -e ~/.cache/$marker/in"
 	expect "/etc is read-only" 1 inside "touch /etc/agent-sandbox-test"
+	expect "read-only pins nested under HOME are readable and not writable inside" 0 inside "grep -qx pin ~/.agent-sandbox-smoke-ro/data.txt && ! touch ~/.agent-sandbox-smoke-ro/w"
 	expect "real home is not visible" 1 inside "test -e '$HOME/.bashrc' || test -e '$HOME/.ssh'"
 	expect "host /tmp and /var/tmp are not visible" 1 inside "test -e /tmp/$marker.host || test -e /var/tmp/$marker.host"
 	expect "private /tmp and /var/tmp are writable (1777)" 0 inside "touch /tmp/$marker.in /var/tmp/$marker.in && [ \$(stat -c %a /tmp) = 1777 ] && [ \$(stat -c %a /var/tmp) = 1777 ]"

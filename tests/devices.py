@@ -69,7 +69,7 @@ class Devices(unittest.TestCase):
             ("", "must be an absolute, canonical path"),
             (str(alias), "must be an absolute, canonical path"),
             ("/dev/../dev/null", "must be an absolute, canonical path"),
-            ("/dev/bad:name", "must be an absolute, canonical path"),
+            ("/dev/bad:name", "is unavailable"),  # ':' is legal now that Landlock lists are JSON
             ("/dev/bad\0name", "must be an absolute, canonical path"),
         ):
             with self.subTest(path=path):

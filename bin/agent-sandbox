@@ -12,6 +12,7 @@ session (network activity, blocked hosts, project changes, suggestions) is print
 it exits and saved under ~/.local/state/agent-sandbox/reports.
 """
 
+import fcntl
 import fnmatch
 import re
 import socket
@@ -88,11 +89,10 @@ def configured_devices(config: dict, read_only: list[str]) -> list[str]:
     policies += [("read_only", p) for p in system_ro + read_only + [INSIDE_DIR]]
     for path in devices:
         # No aliases: the source and destination must identify the same exact node, and
-        # policy comparisons must not be bypassed through a symlink. ':' separates the
-        # paths passed to sandbox_init's Landlock rules.
-        if (not os.path.isabs(path) or "\0" in path or os.pathsep in path
+        # policy comparisons must not be bypassed through a symlink.
+        if (not os.path.isabs(path) or "\0" in path
                 or os.path.realpath(path) != path):
-            die(f"device {path!r} must be an absolute, canonical path without symlinks or ':'")
+            die(f"device {path!r} must be an absolute, canonical path without symlinks")
         try:
             mode = os.stat(path).st_mode
         except OSError as e:
@@ -309,17 +309,22 @@ def sandbox_env(pass_env: list[str], token: str, backend: str) -> dict:
 
 # Destinations Squid refuses even for allowlisted names: anything that would reach the WSL VM,
 # the Windows host (NAT gateway, localhost forwarding), the LAN, or cloud metadata services.
+# The IPv6 transition prefixes (::/96 IPv4-compatible, NAT64, Teredo, 6to4) can embed
+# loopback/private IPv4 addresses, so they are refused too; Python's ipaddress.is_global
+# considers some of them global, so the explicit list is the enforcement, not is_global.
+# No entry may be a subnet of another: Squid's dst ACL keeps a splay tree and silently
+# IGNORES the supernet when a subnet is also listed (verified: with "::1 ::/96" present,
+# ::/96 never matched). ::/128 and ::1 are therefore omitted — ::/96 covers them.
 PRIVATE_RANGES = ("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 "
-                  "192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::/128 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8")
+                  "192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::/96 ::ffff:0:0/96 64:ff9b::/96 "
+                  "64:ff9b:1::/48 2001::/32 2002::/16 fc00::/7 fe80::/10 ff00::/8")
 
 
-def squid_capabilities(squid: str) -> tuple[int, bool]:
-    """(major version, built with OpenSSL). ssl_bump and the %ssl::>sni log code need
-    the OpenSSL build (Debian/Ubuntu: the squid-openssl package); the TLS proxy hop
-    itself works on any build with https_port support."""
+def squid_major(squid: str) -> int:
+    """Major version, for the Squid 5 vs 6 certificate option spelling (cert= vs tls-cert=)."""
     out = subprocess.run([squid, "-v"], capture_output=True, text=True).stdout
     m = re.search(r"Version (\d+)", out)
-    return (int(m.group(1)) if m else 0), "--with-openssl" in out
+    return int(m.group(1)) if m else 0
 
 
 def session_tls_material(session: Path) -> None:
@@ -357,7 +362,7 @@ def session_tls_material(session: Path) -> None:
 
 
 def squid_config(session: Path, port: int, hosts: list[str], ports: list[int], deny: list[str],
-                 sni: bool, legacy_tls: bool) -> str:
+                 legacy_tls: bool) -> str:
     exact = [h for h in hosts if not h.startswith("*.")] or ["agent-sandbox.invalid"]
     subdomains = [re.escape(h[1:]) + "$" for h in hosts if h.startswith("*.")] or [r"\.agent-sandbox\.invalid$"]
     (session / "allow-exact.txt").write_text("\n".join(exact) + "\n")
@@ -376,11 +381,11 @@ def squid_config(session: Path, port: int, hosts: list[str], ports: list[int], d
         deny_rules += "http_access deny denied_subdomains\n"
     # Squid 6 renamed the https_port certificate options to tls-*; 5.x spells them cert=/key=.
     cert_opt, key_opt = ("cert", "key") if legacy_tls else ("tls-cert", "tls-key")
-    logformat = "logformat agentsandbox %ts.%03tu %tr %Ss/%03>Hs %rm %ru %>st %<st" + (" %ssl::>sni" if sni else "")
-    # peek reads the TLS ClientHello (SNI) for the exit report's domain-fronting advisories,
-    # then splice keeps the tunnel end-to-end encrypted: no CA is installed in any agent.
-    # Non-TLS bytes inside a CONNECT tunnel fail the peek; only HTTPS egress was intended.
-    bump = "acl step1 at_step SslBump1\nssl_bump peek step1\nssl_bump splice all\n" if sni else ""
+    logformat = "logformat agentsandbox %ts.%03tu %tr %Ss/%03>Hs %rm %ru %>st %<st"
+    # SNI inside CONNECT tunnels is not inspected: ssl_bump never fired on this TLS host hop
+    # (Squid 6 refuses ssl-bump on https_port without intercept/tproxy), so the peek directives
+    # and the %ssl::>sni log field were removed rather than left silently dead. Domain fronting
+    # through an allowlisted name on a shared CDN is possible and undetected (see README).
     return f"""
 https_port 127.0.0.1:{port} {cert_opt}={session}/squid.crt {key_opt}={session}/squid.key
 pid_filename {session}/squid.pid
@@ -399,7 +404,7 @@ acl allowed_ports port {" ".join(map(str, ports))}
 acl allowed_exact dstdomain -n "{session}/allow-exact.txt"
 acl allowed_subdomains dstdom_regex -n -i "{session}/allow-subdomains.txt"
 acl private_dst dst {PRIVATE_RANGES}
-{deny_acls}{bump}
+{deny_acls}
 # Order matters: the name check comes first so non-allowlisted names are never resolved
 # (no DNS exfiltration through the proxy); dst then resolves allowlisted names only.
 # The deny list is checked before the allowlist: an explicit denial always wins.
@@ -413,7 +418,7 @@ http_access deny all
 
 
 def start_proxy(session: Path, hosts: list[str], ports: list[int], deny: list[str],
-                sni: bool, legacy_tls: bool) -> list[subprocess.Popen]:
+                legacy_tls: bool) -> list[subprocess.Popen]:
     """Squid (CONNECT allowlist) on a private loopback port, spoken TLS with a per-session
     certificate, exposed to the sandbox only via a Unix socket that socat forwards to it."""
     squid = system_tool("squid")
@@ -422,7 +427,7 @@ def start_proxy(session: Path, hosts: list[str], ports: list[int], deny: list[st
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     conf = session / "squid.conf"
-    conf.write_text(squid_config(session, port, hosts, ports, deny, sni, legacy_tls))
+    conf.write_text(squid_config(session, port, hosts, ports, deny, legacy_tls))
     log = open(session / "proxy.err", "w")
     procs = [subprocess.Popen([squid, "-N", "-f", str(conf)], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)]
     # Readiness means a full TLS handshake against the session CA, not a bare TCP connect:
@@ -592,6 +597,10 @@ def report_runsc_failure(session: Path, verbose: bool) -> bool:
     spec = json.loads((session / "bundle" / "config.json").read_text())
     spec["process"]["env"] = [e.split("=", 1)[0] + "=<redacted>" for e in spec["process"]["env"]]  # API keys
     (keep / "config.json").write_text(json.dumps(spec, indent=1))
+    # The logs can contain environment values (--verbose strace); keep them private.
+    os.chmod(keep, 0o700)
+    for f in keep.iterdir():
+        os.chmod(f, 0o700 if f.is_dir() else 0o600)
     print("agent-sandbox: gVisor failed to start the sandbox. Relevant log lines:", file=sys.stderr)
     for line in lines[-15:]:
         print(f"  {line}", file=sys.stderr)
@@ -617,6 +626,57 @@ def wait_for_child(child: subprocess.Popen, proxy_procs: list[subprocess.Popen],
                 return child.wait(), True
         except KeyboardInterrupt:
             continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
+
+
+class Terminated(Exception):
+    """Raised in the launcher when SIGTERM/SIGHUP arrives, so run()'s finally still cleans up."""
+
+    def __init__(self, signum: int):
+        super().__init__(f"signal {signum}")
+        self.signum = signum
+
+
+def _terminated(signum, _frame) -> None:
+    raise Terminated(signum)
+
+
+def sweep_stale_sessions(runtime: str) -> None:
+    """Removes session directories whose launcher died without cleanup (SIGKILL, crash, power
+    loss): the pid recorded in launcher.pid is gone and the directory is past the grace period.
+    Anything that cannot be verified as ours-and-dead is left alone (unreadable pid file, live
+    or foreign pid, fresh directory), and a flock keeps concurrent launchers from sweeping
+    each other. Windows has its own remove_stale_sessions()."""
+    try:
+        fd = os.open(os.path.join(runtime, "agent-sandbox-sweep.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return  # another launcher is sweeping right now
+        now = time.time()
+        for entry in Path(runtime).glob("agent-sandbox-*"):
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                pid = int((entry / "launcher.pid").read_text().strip())
+                if pid <= 0:
+                    continue
+                try:
+                    os.kill(pid, 0)
+                    continue  # the launcher is still alive
+                except ProcessLookupError:
+                    pass  # dead: candidate for removal
+                except PermissionError:
+                    continue  # alive but not ours to signal: leave it alone
+                if now - entry.stat().st_mtime < 600:
+                    continue  # grace period: a live launcher may not have written its pid yet
+                shutil.rmtree(entry, ignore_errors=True)
+            except (OSError, ValueError):
+                continue  # unreadable or not one of ours: never touch
+    finally:
+        os.close(fd)
 
 
 def run(argv: list[str]) -> int:
@@ -731,8 +791,10 @@ def run(argv: list[str]) -> int:
     # or symlinked by another local user, letting them substitute session files (proxy
     # socket, token, seccomp filters, TLS keys).
     runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    sweep_stale_sessions(runtime)
     session = Path(tempfile.mkdtemp(prefix="agent-sandbox-", dir=runtime))
     (session / "pub").mkdir()
+    (session / "launcher.pid").write_text(f"{os.getpid()}\n")  # for sweep_stale_sessions
     token = secrets.token_hex(16)
     (session / "pub" / "token").write_text(token + "\n")
 
@@ -751,12 +813,16 @@ def run(argv: list[str]) -> int:
     git_start = report.git_snapshot(project)
     started = time.time()
     pass_fds, host_procs, status_r, code, platform = (), [], None, None, None
+    child = None
+    landlock_enabled = backend == "bwrap" and bool(config.get("landlock", True))
+    # SIGTERM/SIGHUP (terminal closed, session killed) must run the cleanup in finally: the
+    # default action kills the process without running it, orphaning Squid/socat and leaving
+    # the session directory (TLS keys, access log, gVisor bundle with env values) on disk.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _terminated)
     try:
-        major, openssl_build = squid_capabilities(system_tool("squid"))
-        if hosts and not openssl_build:
-            notes.append("SNI inspection unavailable (squid built without OpenSSL; Debian/Ubuntu: "
-                         "install squid-openssl), so the exit report cannot flag domain fronting")
-        host_procs = start_proxy(session, hosts, ports, deny, sni=openssl_build, legacy_tls=major < 6)
+        major = squid_major(system_tool("squid"))
+        host_procs = start_proxy(session, hosts, ports, deny, legacy_tls=major < 6)
         fwd_procs, sandbox_forwards = start_forwards(session, forwards)
         host_procs += fwd_procs
         if sandbox_forwards:
@@ -772,14 +838,17 @@ def run(argv: list[str]) -> int:
             # sandbox_init reports Landlock's status on this pipe and closes it before the agent starts.
             status_r, status_w = os.pipe()
             pass_fds = (os.open(session / "seccomp.bpf", os.O_RDONLY), status_w)
-            links, dirs = system_dirs()
-            env.update({
-                "AGENT_SANDBOX_STATUS_FD": str(status_w),
-                "AGENT_SANDBOX_LANDLOCK": "1",
-                "AGENT_SANDBOX_LANDLOCK_RO": os.pathsep.join(dirs + read_only + [INSIDE_DIR]),
-                "AGENT_SANDBOX_LANDLOCK_RW": os.pathsep.join([*PRIVATE_TMP, "/dev", "/proc", HOME, project, *(dst for _, dst in read_write), *devices]),
-                "AGENT_SANDBOX_LANDLOCK_PORTS": os.pathsep.join(str(p) for p in tcp_ports),
-            })
+            env["AGENT_SANDBOX_STATUS_FD"] = str(status_w)
+            if landlock_enabled:
+                _, dirs = system_dirs()
+                # JSON, not os.pathsep-joined: a path containing ':' must not split into two rules.
+                env.update({
+                    "AGENT_SANDBOX_LANDLOCK": "1",
+                    "AGENT_SANDBOX_LANDLOCK_RO": json.dumps(dirs + read_only + [INSIDE_DIR]),
+                    "AGENT_SANDBOX_LANDLOCK_RW": json.dumps([*PRIVATE_TMP, "/dev", "/proc", HOME, project,
+                                                             *(dst for _, dst in read_write), *devices]),
+                    "AGENT_SANDBOX_LANDLOCK_PORTS": json.dumps(tcp_ports),
+                })
             command = bwrap_command(cmd, cwd, project, read_write, read_only, devices, session, pass_fds[0])
         else:
             platform = gvisor_platform(config)
@@ -797,7 +866,18 @@ def run(argv: list[str]) -> int:
             code = None  # gVisor never started the agent: nothing to report
             return 128
         return 128 - code if code < 0 else code
+    except Terminated as t:
+        # SIGTERM/SIGHUP: kill the sandbox, then let finally clean up and still write the report.
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait()
+        if child is not None:
+            code = 128 + t.signum
+            notes.append(f"launcher received signal {t.signum}; terminated the sandbox and cleaned up")
+        return 128 + t.signum
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # let the cleanup below finish undisturbed
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
         for proc in host_procs:
             proc.send_signal(signal.SIGTERM)
         for proc in host_procs:
@@ -806,7 +886,12 @@ def run(argv: list[str]) -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
         if code is not None:  # the sandbox ran: report what happened
-            landlock = "n/a (gVisor does not implement Landlock)" if backend == "gvisor" else "status unknown"
+            if backend == "gvisor":
+                landlock = "n/a (gVisor does not implement Landlock)"
+            elif not landlock_enabled:
+                landlock = "disabled (landlock = false in config)"
+            else:
+                landlock = "status unknown"
             if status_r is not None:
                 with os.fdopen(status_r) as status:
                     landlock = json.loads(status.read() or "{}").get("landlock", landlock)
@@ -882,11 +967,6 @@ def doctor() -> int:
         row("libseccomp (python)", False, "sudo apt install python3-seccomp")
     squid = system_tool("squid")
     row("squid", bool(squid), subprocess.run([squid, "-v"], capture_output=True, text=True).stdout.splitlines()[0] if squid else f"not in {SYSTEM_PATH}: sudo apt install squid")
-    if squid:
-        major, openssl_build = squid_capabilities(squid)
-        row("squid ssl_bump (SNI advisory)", openssl_build,
-            f"OpenSSL build (v{major}): peek/splice SNI advisories enabled" if openssl_build
-            else f"no OpenSSL (v{major}): install squid-openssl for domain-fronting advisories")
     row("openssl", bool(system_tool("openssl")), system_tool("openssl") or f"not in {SYSTEM_PATH}: required for the proxy's TLS hop")
     row("socat", bool(system_tool("socat")), system_tool("socat") or f"not in {SYSTEM_PATH}: sudo apt install socat")
     runsc = system_tool("runsc")

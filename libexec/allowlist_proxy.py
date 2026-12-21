@@ -21,9 +21,17 @@ from pathlib import Path
 
 from report import host_allowed
 
+# Refused destination networks. The IPv6 transition prefixes (::/96 IPv4-compatible, NAT64
+# 64:ff9b::/96 and 64:ff9b:1::/48, Teredo 2001::/32, 6to4 2002::/16) can embed loopback or
+# private IPv4 addresses; ipaddress.is_global considers some of them global, so the explicit
+# list is the enforcement. Used by the proxy and by the Windows launcher's pinned mode.
+# Kept identical to the launcher's PRIVATE_RANGES: no entry may be a subnet of another
+# (Squid's dst ACL silently ignores the supernet then), so ::/128 and ::1 are omitted —
+# ::/96 covers them.
 PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 "
-    "192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8").split()]
+    "192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::/96 ::ffff:0:0/96 64:ff9b::/96 "
+    "64:ff9b:1::/48 2001::/32 2002::/16 fc00::/7 fe80::/10 ff00::/8").split()]
 HEAD_LIMIT = 16384  # enforced via start_server(limit=...); readuntil then raises LimitOverrunError
 TIMEOUT = 15
 

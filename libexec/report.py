@@ -5,7 +5,9 @@ project's git state before and after, the sandbox's own status (backend, Landloc
 report is saved under $XDG_STATE_HOME/agent-sandbox/reports, which is not mounted inside.
 """
 
+import hashlib
 import json
+import re
 import shlex
 import shutil
 import os
@@ -43,6 +45,16 @@ GIT_SAFE_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"
 
 REPORTS = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "agent-sandbox" / "reports"
 
+_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _clean(s: str) -> str:
+    """Replaces control characters (ESC/OSC terminal sequences, C1 controls, newlines) in
+    values that originated inside the sandbox — proxy log fields, git paths, commit
+    subjects — before they reach the host terminal or a Markdown report. The raw access
+    log kept beside the report preserves the original bytes."""
+    return _CTRL.sub("?", s)
+
 
 def host_allowed(host: str, patterns: list[str]) -> bool:
     host = host.lower().rstrip(".")
@@ -64,13 +76,27 @@ def _dirty(project: str) -> list[str]:
     return [entry[3:] for entry in out.split("\0") if entry]
 
 
+def _blob_id(path: Path) -> str:
+    """Git blob id of a worktree path, computed locally as sha1("blob <len>\\0" + content).
+    Symlinks hash their target text, matching what git stores in the tree — git hash-object
+    follows the link and hashes the target's content, which never matches the tree entry."""
+    data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()
+    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+
+
 def _hashes(project: str, paths: list[str]) -> dict[str, str | None]:
-    """Content id of each worktree path, hashed as-is (--no-filters: a tampered repository
-    must not get its clean filters executed on the host). Compared consistently before and
-    after, so unfiltered ids are fine; no objects are written."""
-    existing = [p for p in paths if os.path.isfile(os.path.join(project, p))]
-    ids = _git(project, "hash-object", "--no-filters", "--stdin-paths", stdin="\n".join(existing) + "\n").split() if existing else []
-    return {p: dict(zip(existing, ids)).get(p) for p in paths}
+    """Content id of each worktree path, computed without invoking git: a tampered repository
+    must not get its clean filters executed on the host, and git hash-object --stdin-paths
+    cannot represent filenames containing newlines. Compared consistently before and after,
+    so the ids only need to match git's tree entries, which _blob_id does."""
+    out = {}
+    for p in paths:
+        full = Path(project) / p
+        try:
+            out[p] = _blob_id(full) if os.path.lexists(full) else None
+        except OSError:
+            out[p] = None
+    return out
 
 
 def git_snapshot(project: str) -> dict | None:
@@ -92,7 +118,7 @@ def git_changes(project: str, start: dict | None, limit: int = 200) -> dict | No
     commits = []
     if head and head != start["head"]:
         rng = f"{start['head']}..{head}" if start["head"] else head
-        commits = _git(project, "log", "--format=%h %s", rng).splitlines()
+        commits = [_clean(c) for c in _git(project, "log", "--format=%h %s", rng).splitlines()]
         if start["head"]:
             candidates |= set(_git(project, "diff", "--name-only", "--no-renames", "-z", start["head"], head).split("\0")) - {""}
     candidates = sorted(candidates)
@@ -107,69 +133,60 @@ def git_changes(project: str, start: dict | None, limit: int = 200) -> dict | No
     files = []
     for p in candidates:
         if before[p] != after[p]:
-            files.append({"path": p, "change": "added" if before[p] is None else "deleted" if after[p] is None else "modified"})
+            files.append({"path": _clean(p), "change": "added" if before[p] is None else "deleted" if after[p] is None else "modified"})
     return {"commits": commits, "files": files[:limit], "files_total": len(files)}
 
 
 # ---------------------------------------------------------------- network (Squid log)
 
 def network_activity(access_log: Path, allow: list[str], ports: list[int], deny: list[str] = ()) -> dict:
-    """Parses the agentsandbox logformat: epoch duration_ms status method url bytes_up bytes_down,
-    plus an optional trailing TLS SNI field (squid built with OpenSSL + ssl_bump peek)."""
+    """Parses the agentsandbox logformat: epoch duration_ms status method url bytes_up bytes_down.
+    Fields that originated inside the sandbox are stripped of control characters before they
+    are rendered anywhere; malformed lines are skipped and counted, not fatal."""
     hosts, denied = {}, {}
+    malformed = 0
     try:
         lines = access_log.read_text(errors="replace").splitlines()
     except OSError:
         lines = []
     for line in lines:
-        f = line.split()
-        if len(f) < 7 or f[3] == "-":  # "-": connections without a request (readiness probe)
-            continue
-        ts, status, method, target = float(f[0]), f[2], f[3], f[4]
-        sni = f[7] if len(f) > 7 else None  # None: log line without the SNI field
-        if status.startswith("TCP_DENIED/"):
-            host, _, port = target.rpartition(":")
-            if method != "CONNECT":
-                why = "plain HTTP; only HTTPS via CONNECT is allowed"
-            elif not port.isdigit() or int(port) not in ports:
-                why = f"port {port} not allowed"
-            elif host_allowed(host, deny):
-                why = "on the deny list ([network].deny)"
-            elif host_allowed(host, allow):
-                why = "resolves to a private, loopback or link-local address"
-            else:
-                why = "not in allowlist"
-            d = denied.setdefault(target, {"target": target, "host": host if method == "CONNECT" else None, "reason": why, "count": 0, "first": ts})
-            d["count"] += 1
-        elif method == "CONNECT":
-            h = hosts.setdefault(target, {"target": target, "connections": 0, "bytes_up": 0, "bytes_down": 0,
-                                         "first": ts, "last": ts, "snis": {}, "no_sni": 0})
-            h["connections"] += 1
-            h["bytes_up"] += int(f[5]) if f[5].isdigit() else 0
-            h["bytes_down"] += int(f[6]) if f[6].isdigit() else 0
-            h["last"] = ts
-            if sni is not None:
-                if sni == "-":
-                    h["no_sni"] += 1
+        try:
+            f = line.split()
+            if len(f) < 7:
+                malformed += 1  # a real log line always has 7 fields
+                continue
+            if f[3] == "-":  # connections without a request (readiness probe)
+                continue
+            ts, status, method, target = float(f[0]), f[2], _clean(f[3]), _clean(f[4])
+            if status.startswith("TCP_DENIED/"):
+                host, _, port = target.rpartition(":")
+                if method != "CONNECT":
+                    why = "plain HTTP; only HTTPS via CONNECT is allowed"
+                elif not port.isdigit() or int(port) not in ports:
+                    why = f"port {port} not allowed"
+                elif host_allowed(host, deny):
+                    why = "on the deny list ([network].deny)"
+                elif host_allowed(host, allow):
+                    why = "resolves to a private, loopback or link-local address"
                 else:
-                    h["snis"][sni] = h["snis"].get(sni, 0) + 1
+                    why = "not in allowlist"
+                d = denied.setdefault(target, {"target": target, "host": host if method == "CONNECT" else None, "reason": why, "count": 0, "first": ts})
+                d["count"] += 1
+            elif method == "CONNECT":
+                h = hosts.setdefault(target, {"target": target, "connections": 0, "bytes_up": 0, "bytes_down": 0,
+                                             "first": ts, "last": ts})
+                h["connections"] += 1
+                h["bytes_up"] += int(f[5]) if f[5].isdigit() else 0
+                h["bytes_down"] += int(f[6]) if f[6].isdigit() else 0
+                h["last"] = ts
+        except (ValueError, IndexError):
+            malformed += 1  # a corrupted line must not lose the whole report
     used = [t.rpartition(":")[0] for t in hosts]
     unused = [p for p in allow if not any(host_allowed(h, [p]) for h in used)]
-    # Domain-fronting advisory: the CONNECT name is allowlisted, but the TLS SNI inside the
-    # tunnel names a different host (only possible via a shared CDN; seen via ssl_bump peek).
-    mismatches, no_sni = [], []
-    for t, h in hosts.items():
-        host = t.rpartition(":")[0].lower().rstrip(".")
-        for sni, count in h["snis"].items():
-            if sni.lower().rstrip(".") != host:
-                mismatches.append({"target": t, "sni": sni, "connections": count})
-        if h["no_sni"]:
-            no_sni.append({"target": t, "connections": h["no_sni"]})
     return {"hosts": sorted(hosts.values(), key=lambda h: -h["connections"]),
             "denied": sorted(denied.values(), key=lambda d: -d["count"]),
             "unused_allowlist": unused,
-            "sni_mismatches": sorted(mismatches, key=lambda m: -m["connections"]),
-            "no_sni": sorted(no_sni, key=lambda m: -m["connections"])}
+            "malformed": malformed}
 
 
 # ---------------------------------------------------------------- assembling and rendering
@@ -179,15 +196,6 @@ def build(*, agent, command, backend, platform, project, started, exit_code, iso
     """access_log is None when no proxy saw the traffic (Windows pinned network mode)."""
     ended = time.time()
     net = network_activity(access_log, allow, ports, deny) if access_log else None
-    advisories = []
-    if net:
-        for m in net["sni_mismatches"]:
-            advisories.append(f"possible domain fronting: CONNECT {m['target']} but the TLS SNI inside "
-                              f"the tunnel was {m['sni']} ({m['connections']} connections) — an allowlisted "
-                              "name is reaching a different host (shared CDN)")
-        for m in net["no_sni"]:
-            advisories.append(f"CONNECT {m['target']} carried no TLS SNI ({m['connections']} connections): "
-                              "a non-TLS protocol or an SNI-less client used the tunnel")
     suggestions = []
     missing = sorted({d["host"] for d in net["denied"] if d["reason"] == "not in allowlist" and d["host"]}) if net else []
     if missing:
@@ -197,7 +205,7 @@ def build(*, agent, command, backend, platform, project, started, exit_code, iso
         "agent": agent, "command": command, "backend": backend, "platform": platform, "project": project,
         "started": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
         "duration_s": round(ended - started), "exit_code": exit_code, "isolation": isolation,
-        "allowlist": allow, "ports": ports, "network": net, "advisories": advisories, "deny": list(deny),
+        "allowlist": allow, "ports": ports, "network": net, "deny": list(deny),
         "project_changes": git_changes(project, git_start), "notes": notes, "suggestions": suggestions,
     }
 
@@ -233,6 +241,8 @@ def summary(r: dict, path: Path | None) -> list[str]:
         shown = ", ".join(f"{d['target']} x{d['count']} ({d['reason']})" for d in net["denied"][:5])
         more = f", +{len(net['denied']) - 5} more" if len(net["denied"]) > 5 else ""
         out.append(f"  blocked: {shown}{more}")
+    if net and net.get("malformed"):
+        out.append(f"  note: {net['malformed']} malformed proxy log line(s) skipped")
     changes = r["project_changes"]
     if changes is not None:
         kinds = {}
@@ -240,12 +250,21 @@ def summary(r: dict, path: Path | None) -> list[str]:
             kinds[f["change"]] = kinds.get(f["change"], 0) + 1
         detail = f" ({', '.join(f'{n} {k}' for k, n in sorted(kinds.items()))})" if kinds else ""
         out.append(f"  project: {_n(len(changes['commits']), 'new commit')}, {_n(changes['files_total'], 'file')} changed{detail}")
-    out += [f"  advisory: {a}" for a in r.get("advisories", [])]
     out += [f"  note: {n}" for n in r["notes"]]
     out += [f"  suggestion: {s}" for s in r["suggestions"]]
     if path:
         out.append(f"  report: {path}")
     return out
+
+
+def _md_cell(s: str) -> str:
+    """Escapes a value interpolated into a Markdown table cell."""
+    return s.replace("|", "\\|")
+
+
+def _md_code(s: str) -> str:
+    """Escapes a value interpolated into a Markdown inline-code span."""
+    return s.replace("`", "'")
 
 
 def markdown(r: dict) -> str:
@@ -265,11 +284,11 @@ def markdown(r: dict) -> str:
         lines.append("Not logged: no proxy carried the traffic in this network mode.")
     else:
         lines += ["| Destination | Connections | Up | Down | First | Last |", "|---|---:|---:|---:|---|---|"]
-        lines += [f"| {h['target']} | {h['connections']} | {_size(h['bytes_up'])} | {_size(h['bytes_down'])} | {t(h['first'])} | {t(h['last'])} |" for h in net["hosts"]]
+        lines += [f"| {_md_cell(h['target'])} | {h['connections']} | {_size(h['bytes_up'])} | {_size(h['bytes_down'])} | {t(h['first'])} | {t(h['last'])} |" for h in net["hosts"]]
         if not net["hosts"]:
             lines.append("| (no connections) | | | | | |")
         lines += ["", "### Blocked", ""]
-        lines += [f"- `{d['target']}` x{d['count']}, first at {t(d['first'])}: {d['reason']}" for d in net["denied"]] or ["None."]
+        lines += [f"- `{_md_code(d['target'])}` x{d['count']}, first at {t(d['first'])}: {d['reason']}" for d in net["denied"]] or ["None."]
         if net["unused_allowlist"]:
             lines += ["", f"Allowlisted but not used this session: {', '.join(net['unused_allowlist'])}"]
     changes = r["project_changes"]
@@ -279,11 +298,9 @@ def markdown(r: dict) -> str:
     else:
         lines += ["Commits made during the session:", ""] + [f"- {c}" for c in changes["commits"]] if changes["commits"] else ["No commits."]
         lines += ["", f"Files whose content changed during the session ({changes['files_total']}; edits that predate the session are excluded):", ""]
-        lines += [f"- {f['change']}: `{f['path']}`" for f in changes["files"]] or ["None."]
+        lines += [f"- {f['change']}: `{_md_code(f['path'])}`" for f in changes["files"]] or ["None."]
         if changes["files_total"] > len(changes["files"]):
             lines.append(f"- ... {changes['files_total'] - len(changes['files'])} more")
-    if r.get("advisories"):
-        lines += ["", "## Advisories", ""] + [f"- {a}" for a in r["advisories"]]
     if r["notes"] or r["suggestions"]:
         lines += ["", "## Notes and suggestions", ""] + [f"- {n}" for n in r["notes"]] + [f"- {s}" for s in r["suggestions"]]
     return "\n".join(lines) + "\n"
@@ -291,12 +308,18 @@ def markdown(r: dict) -> str:
 
 def save(r: dict, access_log: Path | None) -> Path:
     REPORTS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(REPORTS, 0o700)
     stem = str(REPORTS / f"{time.strftime('%Y%m%d-%H%M%S')}-{r['agent']}")
-    Path(stem + ".json").write_text(json.dumps(r, indent=1), encoding="utf-8")
+
+    def write(path: Path, text: str) -> None:
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, 0o600)  # reports name hosts, paths and commit subjects: user-only
+
+    write(Path(stem + ".json"), json.dumps(r, indent=1))
     if access_log and access_log.exists():
-        Path(stem + ".access.log").write_text(access_log.read_text(errors="replace"), encoding="utf-8")
+        write(Path(stem + ".access.log"), access_log.read_text(errors="replace"))
     md = Path(stem + ".md")
-    md.write_text(markdown(r), encoding="utf-8")
+    write(md, markdown(r))
     return md
 
 

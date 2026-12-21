@@ -82,12 +82,16 @@ def landlock_abi() -> int:
     return max(ret, 0)
 
 
+class LandlockUnavailable(Exception):
+    """Landlock is absent or too old (ABI < 2): skip it, bubblewrap still isolates."""
+
+
 def apply_landlock(read_only: list[str], read_write: list[str], tcp_ports: list[int]) -> str:
     """Restricts this process and its descendants. Returns a one-line summary."""
     abi = landlock_abi()
     if abi < 2:
         # ABI 1 always denies renaming/linking across directories (git, npm and pip do that).
-        raise OSError(f"Landlock ABI {abi} is unusable (need >= 2, i.e. Linux >= 5.19)")
+        raise LandlockUnavailable(f"Landlock ABI {abi} is unusable (need >= 2, i.e. Linux >= 5.19)")
 
     handled_fs = (1 << {2: 14, 3: 15, 4: 15}.get(abi, 16)) - 1
     attr = RulesetAttr(fs=handled_fs)
@@ -191,11 +195,13 @@ def start_bridge(port: int, sock: str, label: str = "proxy") -> None:
     The relay is pure Python and never execs: it sets PR_SET_DUMPABLE=0, which survives
     (execve resets the flag, so an exec'd socat cannot be protected this way) and makes
     /proc/<pid>/mem and pidfd_getfd require CAP_SYS_PTRACE even when yama ptrace_scope=0 —
-    the agent cannot hijack the bridge to regain socket(AF_UNIX). The process name is set to
-    "as-relay" so ps and the smoke test can identify it."""
+    the agent cannot hijack the bridge to regain socket(AF_UNIX). It also calls setsid(), so
+    a terminal Ctrl-C (SIGINT to the foreground process group) cannot kill it mid-session.
+    The process name is set to "as-relay" so ps and the smoke test can identify it."""
     if os.fork() == 0:
         if os.fork() == 0:
             try:
+                os.setsid()  # own session: terminal signals must not reach the relay
                 _check(libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0), "prctl(SET_DUMPABLE)")
                 libc.prctl(PR_SET_NAME, ctypes.c_char_p(b"as-relay"), 0, 0, 0)
             except OSError as e:
@@ -237,16 +243,22 @@ def run_as_pid1(argv: list[str]) -> None:
 
 def main() -> None:
     argv = sys.argv[1:] or [os.environ.get("SHELL", "/bin/bash")]
-    split = lambda name: [p for p in os.environ.pop(name, "").split(os.pathsep) if p]
-    read_only, read_write = split("AGENT_SANDBOX_LANDLOCK_RO"), split("AGENT_SANDBOX_LANDLOCK_RW")
-    ports = [int(p) for p in split("AGENT_SANDBOX_LANDLOCK_PORTS")]
+    # JSON lists, not os.pathsep-joined: a path containing ':' must not split into two rules.
+    read_only = json.loads(os.environ.pop("AGENT_SANDBOX_LANDLOCK_RO", "[]"))
+    read_write = json.loads(os.environ.pop("AGENT_SANDBOX_LANDLOCK_RW", "[]"))
+    ports = [int(p) for p in json.loads(os.environ.pop("AGENT_SANDBOX_LANDLOCK_PORTS", "[]"))]
     forwards = json.loads(os.environ.pop("AGENT_SANDBOX_FORWARDS", "[]"))
 
+    landlock_failed = None
     if os.environ.pop("AGENT_SANDBOX_LANDLOCK", "") == "1":
         try:
             summary = apply_landlock(read_only, read_write, ports)
+        except LandlockUnavailable as e:
+            summary = f"Landlock not applied ({e}); bubblewrap isolation still applies"
         except OSError as e:
-            summary = f"WARNING: Landlock not applied ({e}); bubblewrap isolation still applies"
+            # Fail closed: a Landlock setup that errors must not silently degrade the session.
+            summary = f"FAILED to apply ({e}); the agent was not started"
+            landlock_failed = e
         os.environ["AGENT_SANDBOX_LANDLOCK_STATUS"] = summary
         if os.environ.get("AGENT_SANDBOX_VERBOSE") == "1":
             print(f"agent-sandbox: {summary}", file=sys.stderr)
@@ -255,6 +267,10 @@ def main() -> None:
         if status_fd.isdigit():
             os.write(int(status_fd), json.dumps({"landlock": summary}).encode())
             os.close(int(status_fd))
+        if landlock_failed is not None:
+            sys.exit(f"agent-sandbox: Landlock failed to apply: {landlock_failed}\n"
+                     "refusing to start the agent without it (set landlock = false in the "
+                     "config to opt out)")
 
     if not shutil.which(argv[0]):
         sys.exit(f"agent-sandbox: command not found inside the sandbox: {argv[0]} (is its directory listed in read_only?)")

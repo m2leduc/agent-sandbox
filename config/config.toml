@@ -4,10 +4,14 @@
 # "bwrap"  = bubblewrap namespaces + Landlock (fast, default)
 # "gvisor" = gVisor runsc user-space kernel (stronger syscall isolation, slower file I/O)
 backend = "bwrap"
+# Landlock (bwrap backend only). Default true; the launcher fails closed if Landlock is
+# enabled but errors during setup. Set to false only as an escape hatch when a kernel
+# quirk makes Landlock fail on this machine — bubblewrap's mounts still isolate.
+landlock = true
 # Optional host device access, bwrap only. Empty keeps the isolated /dev unchanged.
 # Example for WSL GPU access: devices = ["/dev/dxg"]
-# Entries must be existing character/block devices at absolute canonical paths (no symlinks,
-# "~", or ':'). Missing/invalid devices and overlaps with private/read_only/read_write fail.
+# Entries must be existing character/block devices at absolute canonical paths (no symlinks
+# or "~"). Missing/invalid devices and overlaps with private/read_only/read_write fail.
 # This grants driver access, including ioctls; only opt in to devices you trust agents to use.
 devices = []
 # gVisor platform. "auto" uses systrap (gVisor's default) when the kernel allows it and ptrace
