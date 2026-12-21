@@ -16,7 +16,7 @@ agent-sandbox --backend gvisor amp
 │ agent-sandbox (launcher)        │    │ bwrap namespaces + Landlock + seccomp    │
 │   │                             │    │   or gVisor (runsc, user-space kernel)   │
 │   ├─ squid (loopback, random    │    │                                          │
-│   │   port) ◀─ socat ◀──────────┼────┼── proxy.sock ◀─ socat 127.0.0.1:3128     │
+│   │   port) ◀─ socat ◀──────────┼────┼── proxy.sock ◀─ relay 127.0.0.1:3128     │
 │   │   CONNECT allowlist, no     │    │                     ▲                    │
 │   │   private IPs               │    │                     │                    │
 │   │                             │    │      HTTPS_PROXY ── agent + its tools    │
@@ -101,8 +101,8 @@ The proxy is stock software, not custom code:
      can't be used for DNS exfiltration.
   3. Deny names that resolve to loopback, private, link-local or metadata addresses (the
      WSL VM, the Windows host, the LAN).
-- **socat** carries bytes on both sides of the Unix socket (the same bridging Anthropic's
-  sandbox-runtime uses).
+- **socat** (host side) and a small Python relay (in-sandbox, `PR_SET_DUMPABLE=0`, never
+  execs) carry bytes across the Unix socket boundary.
 - An explicit `[network] deny` list (global, or per project under
   `[project."<path>".network]`) is checked **before** the allowlist, so a denial wins even
   over a `*.wildcard` allow entry. Use it to declare exceptions with a comment — for
@@ -457,8 +457,14 @@ when host-kernel isolation matters more than speed.
   name. A project's `.openhands/hooks.json` *replaces* the user-level one. A repository
   can therefore disable the in-agent guard; the OpenHands launch shim still applies.
   Review new repos' `.amp/` and `.openhands/` directories.
-- `~/.config/amp/settings.json(c)` is pinned read-only only if it exists when the sandbox
-  starts.
+- The launcher refuses to start when a configured `read_only` path does not exist yet but
+  sits inside a read-write directory: missing pins are otherwise skipped, and the agent
+  could create the file inside the sandbox for the host tool to load later (hooks, MCP
+  servers, guard plugins). Agent-state directories (`~/.vibe`, `~/.codex`, `~/.openhands`,
+  `~/.config/amp`) are read-write, so any of your tools' config or extensibility paths that
+  are NOT listed in `read_only` — e.g. `~/.vibe/skills`, `~/.codex/skills`,
+  `~/.openhands/settings.json` — can be created or modified by the agent and loaded by the
+  host tool later. Pin what you use.
 - **Git repositories the agent creates inside the project are still untrusted.** Git
   runs a repository's config in whatever directory you run it, so `cd`-ing into a
   directory the agent made into a repository (or a bare repository) runs its
@@ -479,10 +485,12 @@ when host-kernel isolation matters more than speed.
   OpenSSL squid, `ssl_bump peek` now *detects* it and the exit report carries an
   advisory (detection, not enforcement — `bump` would require a CA trusted by every
   agent). Plain `CONNECT` hostname checks also don't see the HTTP `Host` header.
-- The pre-seccomp socat bridges run as the same UID as the agent; hijacking one (for
-  example via `/proc/<pid>/mem`) would restore `AF_UNIX` connect. seccomp denies
-  `ptrace`/`process_vm_*`, and `agent-sandbox doctor` checks that yama `ptrace_scope`
-  is >= 1, which is what blocks `/proc/<pid>/mem` opens between same-UID processes.
+- The pre-seccomp proxy relays run as the same UID as the agent. They are pure Python and
+  never exec, with `PR_SET_DUMPABLE=0`, which makes `/proc/<pid>/mem` and `pidfd_getfd`
+  require `CAP_SYS_PTRACE` even when yama `ptrace_scope` is 0 (an exec'd process cannot be
+  protected this way — execve resets the flag); seccomp additionally denies
+  `ptrace`/`process_vm_*`/`pidfd_getfd`. On gVisor the same protection depends on the Sentry
+  honoring `PR_SET_DUMPABLE`; `agent-sandbox doctor` still checks yama `ptrace_scope` >= 1.
 - Only HTTPS via `CONNECT` passes. Plain HTTP, SSH (`git@`), and other ports fail by
   design.
 - gVisor reports every seccomp denial as EPERM (it ignores `errnoRet`), so `clone3` is
@@ -620,6 +628,12 @@ window size and resize events.
   batch job (Y/N)?" when the session ends. Either answer is fine.
 - Microsoft Store Python redirects writes under `AppData`, so all agent-sandbox state lives
   under `~\.local`, never `AppData`.
+- Package caches are sandbox-only: the launcher sets `UV_CACHE_DIR` and `npm_config_cache`
+  to `~/.local/state/agent-sandbox/cache` and never grants the host's uv/npm caches (host uv
+  hardlinks cached files into your venvs; npx executes from the npm cache — a shared cache
+  lets the agent plant code the host runs later). If your config still lists
+  `%LOCALAPPDATA%/uv/cache` or `%LOCALAPPDATA%/npm-cache` under `read_write`, remove those
+  entries.
 - When MXC 1.0.0 fails to create a container, it leaves an empty
   `%LOCALAPPDATA%\Packages\sandbox.{guid}` folder behind. Successful runs leave nothing.
 

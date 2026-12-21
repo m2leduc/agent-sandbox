@@ -121,6 +121,42 @@ def private_dirs(paths: list[str]) -> list[tuple[str, str]]:
     return pairs
 
 
+def git_metadata_dirs(roots: list[str]) -> list[str]:
+    """Pinned .git entries for read-write roots. A symlinked .git is refused: the read-only
+    bind follows the link, but the target stays writable at its real path inside the
+    read-write tree, so pinning the link would not pin the metadata."""
+    out = []
+    for p in roots:
+        entry = os.path.join(p, ".git")
+        if os.path.islink(entry):
+            die(f"{entry} is a symlink; a symlinked .git leaves its target writable inside the sandbox "
+                "(the read-only bind follows the link, but the target stays reachable at its real path). "
+                "Replace it with a real .git directory or file.")
+        if os.path.lexists(entry):
+            out.append(entry)
+    return out
+
+
+def creatable_pins(configured_ro: list[str], rw_roots: list[str]) -> list[tuple[str, str]]:
+    """(path, rw_root) pairs: configured read-only paths that do not exist yet but sit inside
+    a directory that is read-write inside the sandbox. existing() skips missing pins, so the
+    agent could create these inside the sandbox and the host tool would load them later
+    (hooks, MCP servers, guard plugins)."""
+    out = []
+    roots = [os.path.realpath(r) for r in rw_roots]
+    for raw in configured_ro:
+        if not isinstance(raw, str):
+            continue
+        p = os.path.realpath(os.path.expanduser(raw))
+        if os.path.lexists(p):
+            continue
+        for r in roots:
+            if p == r or p.startswith(r + os.sep):
+                out.append((p, r))
+                break
+    return out
+
+
 def project_root(projects: list[str]) -> str:
     """The nearest directory with a .git entry. Not `git rev-parse`: git follows
     repository-controlled settings (core.worktree, GIT_DIR), which would let a repository
@@ -133,6 +169,7 @@ def project_root(projects: list[str]) -> str:
     if root is None:
         die(f"{cwd} is not inside a git repository; only a repository's root can be made writable "
             "(run `git init` in the project directory first)")
+    git_metadata_dirs([root])  # refuses a symlinked .git
     home = os.path.realpath(HOME)
     if root == "/" or root == home or home.startswith(root + "/"):
         die(f"refusing to expose {root} read-write; run from inside a project directory")
@@ -502,6 +539,10 @@ def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env:
         "process": {
             "terminal": sys.stdin.isatty(),
             "user": {"uid": 0, "gid": 0},
+            "noNewPrivileges": True,
+            # Rootless runsc maps your host UID to root inside; empty capability sets keep the
+            # sandbox root from holding capabilities even inside its user namespace.
+            "capabilities": {"bounding": [], "effective": [], "inheritable": [], "permitted": [], "ambient": []},
             "args": ["/usr/bin/python3", f"{INSIDE_LIB}/sandbox_init.py", *cmd],
             "env": [f"{k}={v}" for k, v in env.items()],
             "cwd": cwd,
@@ -634,17 +675,46 @@ def run(argv: list[str]) -> int:
         notes.append("forwards: " + ", ".join(f"127.0.0.1:{listen} -> {target}" for listen, target, _ in forwards))
     if deny:
         notes.append("deny list: " + ", ".join(deny))
+    if backend == "bwrap":
+        # The pre-seccomp proxy bridges run as the same UID as the agent; yama scope >= 1 is
+        # what stops the agent opening their /proc/<pid>/mem and hijacking their AF_UNIX
+        # capability. Record it when that kernel protection is absent (doctor checks it too).
+        try:
+            scope = Path("/proc/sys/kernel/yama/ptrace_scope").read_text().strip()
+        except OSError:
+            scope = None
+        if scope in (None, "0"):
+            notes.append("yama ptrace_scope is " + ("unreadable or absent" if scope is None else "0")
+                         + ": the kernel allows same-UID /proc/<pid>/mem access, so the pre-seccomp "
+                           "proxy bridges could be hijacked to regain socket(AF_UNIX)")
 
     cwd = os.path.realpath(os.getcwd())
     grant_rw = existing(grant.get("read_write", []))
     grant_ro = existing(grant.get("read_only", []))
-    extra_git_ro = [os.path.join(p, ".git") for p in grant_rw if os.path.lexists(os.path.join(p, ".git"))]
-    # Things the host executes later stay read-only: the git metadata (its config and hooks run
-    # in your shell prompt, editor and `git push`) and agent-sandbox itself.
+    config_rw = existing(config.get("read_write", []))
+    # Things the host executes later stay read-only: the git metadata of every read-write root
+    # (its config and hooks run in your shell prompt, editor and `git push`), agent-sandbox
+    # itself, and its config. A symlinked .git is refused (see git_metadata_dirs).
     git_dir = os.path.join(project, ".git")
-    read_only = existing(config.get("read_only", [])) + grant_ro + [git_dir, *extra_git_ro, str(ROOT)]
+    extra_git_ro = git_metadata_dirs(grant_rw + config_rw)
+    read_only = (existing(config.get("read_only", [])) + grant_ro
+                 + [git_dir, *extra_git_ro, str(ROOT)] + existing([str(USER_CONFIG)]))
     devices = configured_devices(config, read_only)
-    read_write = [(p, p) for p in existing(config.get("read_write", [])) + grant_rw] + private_dirs(config.get("private", []))
+    read_write = [(p, p) for p in config_rw + grant_rw] + private_dirs(config.get("private", []))
+    # A configured read-only path that does not exist yet is skipped by existing() — but when
+    # it sits inside a read-write root the agent can create it inside the sandbox, and the
+    # host tool loads it later (hooks, MCP servers, guard plugins). Fail closed instead.
+    missing = creatable_pins(list(config.get("read_only", [])) + list(grant.get("read_only", [])),
+                             config_rw + grant_rw + [project])
+    if missing:
+        die("configured read-only path(s) do not exist yet but are inside a read-write directory, so the "
+            "agent could create them inside the sandbox (missing pins are skipped):\n"
+            + "\n".join(f"  {p}  (inside read-write {r})" for p, r in missing)
+            + f"\nFix by creating the file or directory on the host (run the tool once outside the sandbox "
+              f"so it generates valid config), or by removing just those entries from read_only in {USER_CONFIG}. "
+              "Do NOT move the parent directory into read_only to silence this: tools need to write state "
+              "there (Amp chmods ~/.config/amp at startup; Codex and Vibe write auth and state), and a "
+              "read-only parent makes them fail with EROFS.")
     if os.path.commonpath([project, str(ROOT)]) in (project, str(ROOT)):
         notes.append(f"agent-sandbox's own directory {ROOT} overlaps the project, so it was read-only inside")
     # .git directories that are read-only inside never need unsharing (the sandbox cannot
@@ -780,8 +850,9 @@ def doctor() -> int:
     row("python", sys.version_info >= (3, 11), sys.version.split()[0])
     abi = landlock_abi()
     row("landlock", abi >= 2, f"ABI {abi}" + ("" if abi >= 4 else "  (no TCP port rules; needs Linux >= 6.7)") if abi else "unavailable")
-    # The pre-seccomp socat bridges run as the same UID as the agent; yama scope >= 1 is
-    # what stops the agent opening their /proc/<pid>/mem and hijacking their AF_UNIX capability.
+    # The pre-seccomp proxy relays run as the same UID as the agent; yama scope >= 1 is what
+    # stops the agent opening their /proc/<pid>/mem. The relays also run PR_SET_DUMPABLE=0
+    # and never exec, which blocks /proc/<pid>/mem and pidfd_getfd even at scope 0.
     yama = Path("/proc/sys/kernel/yama/ptrace_scope")
     try:
         scope = yama.read_text().strip()
@@ -789,12 +860,12 @@ def doctor() -> int:
         scope = None
     if scope is None:
         row("yama ptrace_scope", False, "unreadable or yama LSM not enabled: same-UID processes can open "
-            "each other's /proc/<pid>/mem, so the proxy bridges could be hijacked")
+            "each other's /proc/<pid>/mem; the proxy relays depend on their PR_SET_DUMPABLE=0 hardening")
     else:
         ok = scope in ("1", "2", "3")
         row("yama ptrace_scope", ok, scope + (" — same-UID /proc/<pid>/mem access blocked" if ok else
-            " — same-UID processes can open each other's /proc/<pid>/mem; the pre-seccomp socat "
-            "bridges could be hijacked (ptrace/process_vm_* are seccomp-denied, /proc/<pid>/mem is not)"))
+            " — same-UID processes can open each other's /proc/<pid>/mem; the pre-seccomp proxy "
+            "relays depend on their PR_SET_DUMPABLE=0 hardening"))
     bwrap = system_tool("bwrap")
     if bwrap:
         probe = subprocess.run([bwrap, "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True, text=True)

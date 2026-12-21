@@ -22,9 +22,11 @@ read_write = [
   "~/.openhands",               # OpenHands settings and conversations
   "~/.codex",                   # OpenAI Codex CLI state, auth and history
   "~/.vibe",                    # Mistral Vibe CLI state, logs and history
-  "%LOCALAPPDATA%/uv/cache",    # uv package cache
-  "%LOCALAPPDATA%/npm-cache",   # npm cache
 ]
+# Package caches are deliberately NOT listed above. The launcher points UV_CACHE_DIR and
+# npm_config_cache at a sandbox-only directory (state/cache) instead: host uv hardlinks
+# cached files into your venvs and npx executes from the npm cache, so a shared cache lets
+# the agent plant code the host runs later. Do not add the host caches here.
 
 # Read-only: agent binaries, toolchains, and configuration the agent must not modify.
 # A read-only path inside a read-write one wins.

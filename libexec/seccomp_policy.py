@@ -25,6 +25,11 @@ DENY = [
     "keyctl", "add_key", "request_key",
     # Debugging/inspecting other processes (breaks strace and gdb inside the sandbox).
     "ptrace", "process_vm_readv", "process_vm_writev", "kcmp",
+    # pidfd_getfd duplicates a live fd from another process (e.g. the pre-seccomp proxy
+    # bridges). It already requires ptrace access, but deny it so bridge protection never
+    # depends on yama alone. pidfd_open stays allowed: alone it only enables signalling
+    # (kill is allowed anyway), and Python's subprocess/asyncio use it for child management.
+    "pidfd_getfd",
     # Host administration.
     "kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module", "reboot",
     "swapon", "swapoff", "acct", "quotactl", "quotactl_fd", "syslog", "vhangup",

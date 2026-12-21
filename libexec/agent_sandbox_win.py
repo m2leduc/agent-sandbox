@@ -36,6 +36,11 @@ LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.join(HOME, "AppData", "
 # package folder, where wxc-exec (a normal process) would not find the session files.
 STATE = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "agent-sandbox"
 DATA = Path(os.environ.get("XDG_DATA_HOME") or "~/.local/share").expanduser() / "agent-sandbox"
+# Sandbox-only package caches (under STATE so a redirected XDG_STATE_HOME keeps tests
+# hermetic). Host uv hardlinks cached files into venvs and npx executes from the npm cache,
+# so the host caches are never granted read-write; sandbox_env points UV_CACHE_DIR and
+# npm_config_cache here instead.
+CACHE = STATE / "cache"
 USER_CONFIG = Path(os.path.expandvars(os.environ.get("AGENT_SANDBOX_CONFIG", "~/.config/agent-sandbox/config.toml"))).expanduser()
 SHELLS = {"cmd", "powershell", "pwsh", "bash", "sh"}
 # The container always starts from this environment (MXC uses process.env verbatim), plus
@@ -101,6 +106,41 @@ def probe(wxc: Path, config_file: Path | None = None) -> dict:
         return {"error": (result.stdout + result.stderr).strip() or "wxc-exec --probe produced no output"}
 
 
+def git_metadata_dirs(roots: list[str]) -> list[str]:
+    """Pinned .git entries for read-write roots. A symlinked .git is refused: the read-only
+    grant follows the link, but the target stays writable at its real path inside the
+    read-write tree, so pinning the link would not pin the metadata."""
+    out = []
+    for p in roots:
+        entry = os.path.join(p, ".git")
+        if os.path.islink(entry):
+            die(f"{entry} is a symlink; a symlinked .git leaves its target writable inside the sandbox "
+                "(the read-only grant follows the link, but the target stays reachable at its real path). "
+                "Replace it with a real .git directory or file.")
+        if os.path.lexists(entry):
+            out.append(entry)
+    return out
+
+
+def creatable_pins(configured_ro: list[str], rw_roots: list[str]) -> list[tuple[str, str]]:
+    """(path, rw_root) pairs: configured read-only paths that do not exist yet but sit inside
+    a read-write root. existing() skips missing pins, so the agent could create them inside
+    and the host tool would load them later (hooks, MCP servers, guard plugins)."""
+    out = []
+    roots = [os.path.normcase(os.path.realpath(r)) for r in rw_roots]
+    for raw in configured_ro:
+        if not isinstance(raw, str):
+            continue
+        p = os.path.normcase(os.path.realpath(expand(raw)))
+        if os.path.lexists(p):
+            continue
+        for r in roots:
+            if p == r or p.startswith(r.rstrip(os.sep) + os.sep):
+                out.append((p, r))
+                break
+    return out
+
+
 def project_root(projects: list[str]) -> str:
     """The nearest directory with a .git entry, found by walking the filesystem. Not
     `git rev-parse`: git follows repository-controlled settings (core.worktree, GIT_DIR),
@@ -115,6 +155,7 @@ def project_root(projects: list[str]) -> str:
     if root is None:
         die(f"{cwd} is not inside a git repository; only a repository's root can be made writable "
             "(run `git init` in the project directory first)")
+    git_metadata_dirs([root])  # refuses a symlinked .git
     root = os.path.realpath(root)
     norm, home = os.path.normcase(root), os.path.normcase(os.path.realpath(HOME))
     if os.path.dirname(root) == root or norm == home or home.startswith(norm + os.sep):
@@ -236,6 +277,10 @@ def sandbox_env(pass_env: list[str], token: str, token_file: str, proxy_url: str
         # every edit (same as the Linux launcher).
         "AIDER_AUTO_COMMITS": "false",
         "AIDER_DIRTY_COMMITS": "false",
+        # Package caches are sandbox-only (see CACHE): the host uv/npm caches are not granted.
+        "UV_CACHE_DIR": str(CACHE / "uv"),
+        "npm_config_cache": str(CACHE / "npm"),
+        "NPM_CONFIG_CACHE": str(CACHE / "npm"),
     })
     if proxy_url:
         env.update({"HTTPS_PROXY": proxy_url, "HTTP_PROXY": proxy_url, "ALL_PROXY": proxy_url,
@@ -414,16 +459,34 @@ def run(argv: list[str]) -> int:
     # against the host environment with wildcards, launcher session variables always added.
     pass_env = list(dict.fromkeys(
         config.get("pass_env", []) + grant.get("pass_env", []) + agent_grant.get("pass_env", [])))
-    read_write = [p for p in existing(config.get("read_write", [])) + grant_rw if not within(p, [project])] + [project]
+    config_rw = [p for p in existing(config.get("read_write", [])) + grant_rw if not within(p, [project])]
+    read_write = config_rw + [project]
+    # Sandbox-only package caches: UV_CACHE_DIR / npm_config_cache (set in sandbox_env) point
+    # here, and the host uv/npm caches are never granted read-write.
+    (CACHE / "uv").mkdir(parents=True, exist_ok=True)
+    (CACHE / "npm").mkdir(parents=True, exist_ok=True)
+    read_write.append(str(CACHE))
     # Things the host executes or trusts later stay read-only, as on Linux: the git metadata
     # (a tampered .git/config would run core.fsmonitor & friends when the host launcher runs
     # git for the report), agent-sandbox itself, and its config. A read-only path inside a
-    # read-write one wins (see config.windows.toml and the smoke test).
-    git_ro = [os.path.join(project, ".git")]
-    git_ro += [os.path.join(p, ".git") for p in grant_rw if os.path.lexists(os.path.join(p, ".git"))]
+    # read-write one wins (see config.windows.toml and the smoke test). A symlinked .git is
+    # refused (see git_metadata_dirs).
+    git_ro = [os.path.join(project, ".git")] + git_metadata_dirs(grant_rw + config_rw)
     read_only = (existing(config.get("read_only", [])) + grant_ro + git_ro
                  + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub), str(ROOT)]
                  + existing([str(USER_CONFIG)]))
+    # Fail closed on configured read-only paths that do not exist yet inside a read-write
+    # root: existing() would skip the pin and the agent could create the file inside.
+    missing = creatable_pins(list(config.get("read_only", [])) + list(grant.get("read_only", [])), read_write)
+    if missing:
+        die("configured read-only path(s) do not exist yet but are inside a read-write directory, so the "
+            "agent could create them inside the sandbox (missing pins are skipped):\n"
+            + "\n".join(f"  {p}  (inside read-write {r})" for p, r in missing)
+            + f"\nFix by creating the file or directory on the host (run the tool once outside the sandbox "
+              f"so it generates valid config), or by removing just those entries from read_only in {USER_CONFIG}. "
+              "Do NOT move the parent directory into read_only to silence this: tools need to write state "
+              "there (Amp chmods ~/.config/amp at startup; Codex and Vibe write auth and state), and a "
+              "read-only parent makes them fail with EROFS.")
     proxy, code, started = None, None, time.time()
     log = session / "wxc-exec.log"
     access_log = session / "access.log"  # None below: no proxy sees the traffic

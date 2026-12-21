@@ -94,6 +94,29 @@ elif check == "vsock":  # gVisor reports every seccomp denial as EPERM
         ok = e.errno in (errno.EAFNOSUPPORT, errno.EPERM)
 elif check == "unix":  # the agent may not create Unix sockets (host sockets in mounted paths)
     ok = failed_with(libc.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0), errno.EPERM)
+elif check == "pidfd_getfd":  # no duplicating a sibling's live fds (the pre-seccomp bridges')
+    import os
+    pidfd = libc.syscall(434, os.getpid(), 0)  # pidfd_open(self); 434 on x86_64 and arm64
+    if pidfd < 0:
+        ok = ctypes.get_errno() == errno.ENOSYS  # kernel without pidfds: nothing to deny
+    else:
+        r = libc.syscall(438, pidfd, 0, 0)  # pidfd_getfd; 438 on x86_64 and arm64
+        ok = r == -1 and ctypes.get_errno() in (errno.EPERM, errno.ENOSYS)
+elif check == "bridge_mem":  # the pre-seccomp proxy relays must not be hijackable
+    import glob, os
+    found, hijacked = 0, False
+    for comm in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            with open(comm, "rb") as f:
+                if f.read().strip() != b"as-relay":
+                    continue
+            found += 1
+            fd = os.open(comm.replace("comm", "mem"), os.O_WRONLY)
+            os.close(fd)
+            hijacked = True
+        except OSError:
+            pass  # expected: EACCES/EPERM (yama, or the relay's PR_SET_DUMPABLE=0)
+    ok = found > 0 and not hijacked
 elif check == "socketpair":  # but anonymous pairs still work (Node/Bun/Python child-process pipes)
     a, b = socket.socketpair()
     a.send(b"x")
@@ -197,10 +220,11 @@ for backend in "${backends[@]}"; do
 	expect "nothing reaches the terminal before the agent's output" 0 sh -c "'$sandbox' --backend $backend -- python3 -c 'print(\"FIRST\")' 2>&1 </dev/null | head -1 | grep -qx FIRST"
 	expect "exit report lists the blocked host" 0 sh -c "'$sandbox' --backend $backend -- curl -s -o /dev/null https://pypi.org 2>&1 </dev/null | grep -q 'blocked: pypi.org:443' && grep -q pypi.org \"\$(ls -t '$work'/state/agent-sandbox/reports/*.md | head -1)\""
 	expect "exit report gives the deny-list reason" 0 sh -c "'$sandbox' --backend $backend -- curl -s -o /dev/null https://a.example.org 2>&1 </dev/null | grep -q 'on the deny list'"
-	expect "proxy relay errors stay off the agent's terminal" 1 sh -c "'$sandbox' --backend $backend -- python3 .probe.py tunnel_abort 2>&1 </dev/null | grep socat"
-	for probe in userns io_uring ptrace vsock x32 unix; do
+	expect "proxy relay errors stay off the agent's terminal" 1 sh -c "'$sandbox' --backend $backend -- python3 .probe.py tunnel_abort 2>&1 </dev/null | grep -E 'socat|as-relay|Traceback'"
+	for probe in userns io_uring ptrace vsock x32 unix pidfd_getfd; do
 		expect "seccomp: $probe denied" 0 inside "python3 .probe.py $probe"
 	done
+	expect "pre-seccomp bridges are not hijackable via /proc/pid/mem" 0 inside "python3 .probe.py bridge_mem"
 	expect "seccomp: threads still work" 0 inside "python3 .probe.py threads"
 	expect "seccomp: socketpair still works" 0 inside "python3 .probe.py socketpair"
 	expect "seccomp: TIOCSTI denied (on a real tty)" 0 script -qec "$sandbox --backend $backend -- python3 .probe.py tiocsti" /dev/null

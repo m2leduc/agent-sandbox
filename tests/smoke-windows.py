@@ -165,6 +165,10 @@ expect(".git is read-only", 1, node(can(str(project / ".git" / "config"), "write
 expect("git commit inside fails (.git read-only)", lambda r: r.returncode != 0,
        sandbox("git", "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid",
                "commit", "-q", "--allow-empty", "-m", "smoke"))
+expect("package caches are sandbox-only (env)", 0, node(
+    "process.exit(process.env.UV_CACHE_DIR && process.env.npm_config_cache ? 0 : 1)"))
+expect("host uv cache is not writable", 1, node(can(str(Path(os.environ["LOCALAPPDATA"]) / "uv" / "cache" / "poison.txt"), "write")))
+expect("host npm cache is not writable", 1, node(can(str(Path(os.environ["LOCALAPPDATA"]) / "npm-cache" / "poison.txt"), "write")))
 (project / "main.js").write_text("console.log('main ok')\n")
 expect("node runs a script (path canonicalization works)", lambda r: "main ok" in r.stdout, sandbox(NODE, str(project / "main.js")))
 expect("nothing reaches the terminal before the agent's output", lambda r: r.stdout.splitlines()[:1] == ["FIRST"],

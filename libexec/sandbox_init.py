@@ -3,9 +3,9 @@
 
 1. Applies a Landlock ruleset when AGENT_SANDBOX_LANDLOCK=1 (bwrap backend; gVisor's
    kernel does not implement Landlock).
-2. Starts socat 127.0.0.1:3128 -> /run/agent-sandbox/session/proxy.sock so
-   HTTP(S)_PROXY-aware tools reach the host's Squid allowlist proxy. The sandbox has no
-   other network route.
+2. Starts a TCP->Unix relay 127.0.0.1:3128 -> /run/agent-sandbox/session/proxy.sock
+   (pure Python, PR_SET_DUMPABLE=0, never execs) so HTTP(S)_PROXY-aware tools reach the
+   host's Squid allowlist proxy. The sandbox has no other network route.
 3. Loads a second seccomp filter that only the agent and its descendants get: no Unix
    sockets, so no host socket mounted into the sandbox can be reached. The bridge above,
    started before it, is the only process that can open one.
@@ -16,6 +16,7 @@
 import ctypes
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -40,6 +41,9 @@ FS_TRUNCATE, FS_IOCTL_DEV = 1 << 14, 1 << 15
 NET_CONNECT_TCP = 1 << 1
 SCOPE_ABSTRACT_UNIX_SOCKET, SCOPE_SIGNAL = 1 << 0, 1 << 1
 PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 38, 22, 2
+# prctl options for the relay: dumpable survives fork but is reset by execve (verified on the
+# host kernel), which is why the relay never execs.
+PR_SET_DUMPABLE, PR_SET_NAME = 4, 15
 
 READ_EXEC = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR
 FILE_RIGHTS = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV
@@ -131,17 +135,81 @@ def load_seccomp(path: str) -> None:
     _check(libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(prog), 0, 0), "prctl(PR_SET_SECCOMP)")
 
 
+def _relay(client: socket.socket, server: socket.socket) -> None:
+    """Forward bytes both ways until both sides close; a half-close propagates."""
+    pair = {client: server, server: client}
+    reading = [client, server]
+    while reading:
+        readable, _, _ = select.select(reading, [], [])
+        for s in readable:
+            try:
+                data = s.recv(65536)
+            except OSError:
+                data = b""
+            if data:
+                try:
+                    pair[s].sendall(data)
+                except OSError:
+                    return
+            else:
+                # EOF: propagate the half-close and stop reading from this side.
+                try:
+                    pair[s].shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                reading.remove(s)
+    client.close()
+    server.close()
+
+
+def _serve(port: int, sock: str) -> None:
+    """Accept TCP connections and relay each to the Unix socket, one forked child per
+    connection (children inherit PR_SET_DUMPABLE=0 through fork)."""
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # auto-reap connection children
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    listener.listen(64)
+    while True:
+        client, _ = listener.accept()
+        if os.fork() == 0:
+            try:
+                listener.close()
+                server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                server.connect(sock)
+                _relay(client, server)
+            except OSError:
+                pass
+            os._exit(0)
+        client.close()
+
+
 def start_bridge(port: int, sock: str, label: str = "proxy") -> None:
-    """socat 127.0.0.1:<port> -> <sock>. Double-forked so it is reparented to the sandbox's
-    init instead of becoming a stray child of the agent."""
+    """TCP 127.0.0.1:<port> -> unix:<sock> relay. Double-forked so it is reparented to the
+    sandbox's init instead of becoming a stray child of the agent.
+
+    The relay is pure Python and never execs: it sets PR_SET_DUMPABLE=0, which survives
+    (execve resets the flag, so an exec'd socat cannot be protected this way) and makes
+    /proc/<pid>/mem and pidfd_getfd require CAP_SYS_PTRACE even when yama ptrace_scope=0 —
+    the agent cannot hijack the bridge to regain socket(AF_UNIX). The process name is set to
+    "as-relay" so ps and the smoke test can identify it."""
     if os.fork() == 0:
         if os.fork() == 0:
-            # stderr too: socat logs every aborted tunnel ("Connection reset by peer") at error
-            # level, which would land in the agent's TUI. Squid's access log records connections.
+            try:
+                _check(libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0), "prctl(SET_DUMPABLE)")
+                libc.prctl(PR_SET_NAME, ctypes.c_char_p(b"as-relay"), 0, 0, 0)
+            except OSError as e:
+                # Loud, before stderr is silenced: a bridge that cannot protect itself must
+                # not start silently.
+                print(f"agent-sandbox: {label} relay refused to start: {e}", file=sys.stderr)
+                os._exit(1)
+            # stderr too: relay errors must not land in the agent's TUI. Squid's access log
+            # records connections.
             devnull = os.open(os.devnull, os.O_RDWR)
             for fd in (0, 1, 2):
                 os.dup2(devnull, fd)
-            os.execv(shutil.which("socat", path=SYSTEM_PATH), ["socat", f"TCP-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork", f"UNIX-CONNECT:{sock}"])
+            _serve(port, sock)
+            os._exit(0)
         os._exit(0)
     os.wait()
     for _ in range(200):  # don't exec the agent before the bridge accepts connections
@@ -150,7 +218,7 @@ def start_bridge(port: int, sock: str, label: str = "proxy") -> None:
             return
         except OSError:
             time.sleep(0.01)
-    sys.exit(f"agent-sandbox: {label} bridge (socat) did not start")
+    sys.exit(f"agent-sandbox: {label} relay did not start")
 
 
 def run_as_pid1(argv: list[str]) -> None:

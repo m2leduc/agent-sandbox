@@ -4,7 +4,7 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")" && pwd)
-config="$HOME/.config"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
 shims="$HOME/.local/share/agent-sandbox/shims"
 guidance="$config/agent-sandbox/AGENTS.md"
 
@@ -26,7 +26,7 @@ put "$repo/config/config.toml" "$config/agent-sandbox/config.toml"
 put "$repo/templates/sandbox-guidance.md" "$guidance"
 
 # Amp: system plugin (local machine only) + user AGENTS.md. Neither is synced to orbs.
-put "$repo/hooks/amp/agent-sandbox-guard.ts" "${XDG_CONFIG_HOME:-$config}/amp/plugins/agent-sandbox-guard.ts"
+put "$repo/hooks/amp/agent-sandbox-guard.ts" "$config/amp/plugins/agent-sandbox-guard.ts"
 put "$repo/templates/sandbox-guidance.md" "$config/amp/AGENTS.md"
 
 # OpenHands: user-level PreToolUse hook + always-on user skill.
@@ -61,3 +61,7 @@ fi
 
 echo
 "$repo/bin/agent-sandbox" doctor
+
+if [ "$config" != "$HOME/.config" ]; then
+	echo "note: XDG_CONFIG_HOME is set ($config); the read_only entries in config.toml assume ~/.config — adjust them to match, or the pins will miss"
+fi
