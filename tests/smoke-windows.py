@@ -62,6 +62,7 @@ def write_config(mode: str) -> None:
     (work / "config.toml").write_text(textwrap.dedent(f"""\
         read_write = {json.dumps([(work / "state-rw").as_posix()])}
         read_only = {json.dumps(ro + [(work / "state-rw" / "plugins").as_posix()])}
+        projects = {json.dumps([work.as_posix()])}
         pass_env = ["TERM"]
         [network]
         mode = "{mode}"
@@ -157,8 +158,13 @@ expect("private TEMP is writable and is not the host's", 0, node(
 expect("sandbox temp files don't reach the next session", 1, node(
     f"try{{require('fs').readFileSync(require('path').join(require('os').tmpdir(),'smoke-{os.getpid()}.in'));process.exit(0)}}catch(e){{process.exit(1)}}"))
 expect("environment is an allowlist", 0, node("process.exit(process.env.AGENT_SANDBOX_SMOKE_SECRET===undefined?0:1)"))
-expect("git works in the project", 0, sandbox("git", "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid",
-                                              "commit", "-q", "--allow-empty", "-m", "smoke"))
+# .git is read-only inside (as on Linux): the host launcher runs git for the session report,
+# and git executes a repository's configured commands (core.fsmonitor, clean filters) — a
+# writable .git is a sandbox-to-host RCE chain. Committing inside now fails, as on Linux.
+expect(".git is read-only", 1, node(can(str(project / ".git" / "config"), "write")))
+expect("git commit inside fails (.git read-only)", lambda r: r.returncode != 0,
+       sandbox("git", "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid",
+               "commit", "-q", "--allow-empty", "-m", "smoke"))
 (project / "main.js").write_text("console.log('main ok')\n")
 expect("node runs a script (path canonicalization works)", lambda r: "main ok" in r.stdout, sandbox(NODE, str(project / "main.js")))
 expect("nothing reaches the terminal before the agent's output", lambda r: r.stdout.splitlines()[:1] == ["FIRST"],

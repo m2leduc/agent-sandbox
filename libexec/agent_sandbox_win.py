@@ -101,16 +101,55 @@ def probe(wxc: Path, config_file: Path | None = None) -> dict:
         return {"error": (result.stdout + result.stderr).strip() or "wxc-exec --probe produced no output"}
 
 
-def project_root() -> str:
-    try:
-        root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        root = os.getcwd()
+def project_root(projects: list[str]) -> str:
+    """The nearest directory with a .git entry, found by walking the filesystem. Not
+    `git rev-parse`: git follows repository-controlled settings (core.worktree, GIT_DIR),
+    which would let a tampered repository choose what becomes writable on the next launch,
+    and running git at launch would execute its configured commands (core.fsmonitor) on the
+    host. Outside a git repository the launcher refuses, so starting it from an arbitrary
+    directory (~\\.ssh, ~\\Documents) never makes that directory writable. The root must also
+    be inside one of the configured `projects` directories, which rules out repositories in
+    places like ~/.config (a dotfiles repository)."""
+    cwd = os.path.realpath(os.getcwd())
+    root = next((d for d in (cwd, *map(str, Path(cwd).parents)) if os.path.lexists(os.path.join(d, ".git"))), None)
+    if root is None:
+        die(f"{cwd} is not inside a git repository; only a repository's root can be made writable "
+            "(run `git init` in the project directory first)")
     root = os.path.realpath(root)
     norm, home = os.path.normcase(root), os.path.normcase(os.path.realpath(HOME))
     if os.path.dirname(root) == root or norm == home or home.startswith(norm + os.sep):
         die(f"refusing to expose {root} read-write; run from inside a project directory")
+    allowed = [os.path.realpath(expand(p)) for p in projects]
+    for parent in allowed:
+        if within(home, [parent]):
+            die(f"projects entry {parent} contains your home directory; list the directories that hold your projects, e.g. ~/src")
+    if not within(root, allowed):
+        listed = ", ".join(allowed) or "none"
+        die(f"{root} is not inside a projects directory (listed: {listed}); move it there or add its parent "
+            f"to projects in {USER_CONFIG}")
     return root
+
+
+def git_candidates() -> list[str]:
+    """Fixed install locations of Git for Windows, for host-side tool resolution."""
+    out = []
+    for var, sub in (("ProgramFiles", r"Git\cmd\git.exe"), ("ProgramFiles(x86)", r"Git\cmd\git.exe"),
+                     ("LocalAppData", r"Programs\Git\cmd\git.exe")):
+        base = os.environ.get(var)
+        if base:
+            out.append(os.path.join(base, sub))
+    return out
+
+
+def find_git(config: dict) -> str | None:
+    """Absolute path to git for host-side reporting, from trusted locations only. Never a
+    bare name: CreateProcess (and shutil.which) search the current directory — the project —
+    before PATH on Windows, so a git.exe planted by a sandboxed process would run on the
+    host. None if not found: the session still runs, the report just skips git tracking."""
+    for c in [config.get("git"), os.environ.get("AGENT_SANDBOX_GIT"), *git_candidates()]:
+        if c and os.path.isfile(expand(c)):
+            return expand(c)
+    return None
 
 
 def project_grant(config: dict, project: str) -> dict:
@@ -193,6 +232,10 @@ def sandbox_env(pass_env: list[str], token: str, token_file: str, proxy_url: str
         "AGENT_SANDBOX_TOKEN_FILE": token_file,
         "AGENT_SANDBOX_BACKEND": "mxc",
         "AMP_SKIP_UPDATE_CHECK": "1",  # the Amp binary is read-only inside
+        # The project's .git is read-only inside; Aider would otherwise fail to commit after
+        # every edit (same as the Linux launcher).
+        "AIDER_AUTO_COMMITS": "false",
+        "AIDER_DIRTY_COMMITS": "false",
     })
     if proxy_url:
         env.update({"HTTPS_PROXY": proxy_url, "HTTP_PROXY": proxy_url, "ALL_PROXY": proxy_url,
@@ -309,7 +352,11 @@ def run(argv: list[str]) -> int:
     wxc = wxc_exec(config)
     cmd = argv or [os.environ.get("COMSPEC", "cmd.exe")]
     agent = Path(cmd[0]).stem.lower()
-    project = project_root()
+    projects = config.get("projects", [])
+    if not isinstance(projects, list) or any(not isinstance(p, str) for p in projects):
+        die("projects in config.toml must be an array of directory strings")
+    project = project_root(projects)
+    report.GIT = find_git(config)  # host-side git for the report, trusted locations only
     grant = project_grant(config, project)
     agents_cfg = config.get("agent", {})
     if not isinstance(agents_cfg, dict):
@@ -368,7 +415,15 @@ def run(argv: list[str]) -> int:
     pass_env = list(dict.fromkeys(
         config.get("pass_env", []) + grant.get("pass_env", []) + agent_grant.get("pass_env", [])))
     read_write = [p for p in existing(config.get("read_write", [])) + grant_rw if not within(p, [project])] + [project]
-    read_only = existing(config.get("read_only", [])) + grant_ro + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub)]
+    # Things the host executes or trusts later stay read-only, as on Linux: the git metadata
+    # (a tampered .git/config would run core.fsmonitor & friends when the host launcher runs
+    # git for the report), agent-sandbox itself, and its config. A read-only path inside a
+    # read-write one wins (see config.windows.toml and the smoke test).
+    git_ro = [os.path.join(project, ".git")]
+    git_ro += [os.path.join(p, ".git") for p in grant_rw if os.path.lexists(os.path.join(p, ".git"))]
+    read_only = (existing(config.get("read_only", [])) + grant_ro + git_ro
+                 + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub), str(ROOT)]
+                 + existing([str(USER_CONFIG)]))
     proxy, code, started = None, None, time.time()
     log = session / "wxc-exec.log"
     access_log = session / "access.log"  # None below: no proxy sees the traffic
@@ -498,18 +553,21 @@ def doctor() -> int:
         ubr = "?"
     row("windows", build.build >= 26100, f"build {build.build}.{ubr}")
     row("python", sys.version_info >= (3, 11), sys.version.split()[0])
-    row("git", bool(shutil.which("git")), shutil.which("git") or "not on PATH (needed for the project root and report)")
     try:
         config = load_config()
     except (OSError, tomllib.TOMLDecodeError) as e:
         row("config", False, f"{USER_CONFIG}: {e}")
         return 1
+    git = find_git(config)
+    row("git", bool(git), git or f"not found in trusted locations (needed for the report); set `git` in {USER_CONFIG}")
     try:
         wxc = wxc_exec(config)
     except SystemExit:
         row("mxc (wxc-exec)", False, "not installed: run install.ps1")
         return 1
-    version = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Item '{wxc}').VersionInfo.ProductVersion"],
+    # Absolute path: a bare "powershell" resolves against the current directory first.
+    powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    version = subprocess.run([powershell, "-NoProfile", "-Command", f"(Get-Item '{wxc}').VersionInfo.ProductVersion"],
                              capture_output=True, text=True).stdout.strip()
     row("mxc (wxc-exec)", True, f"{version}  {wxc}")
     p = probe(wxc)

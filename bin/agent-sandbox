@@ -198,20 +198,50 @@ def parse_forwards(raw: list) -> list[tuple[int, str, str]]:
     return parsed
 
 
-def unshare_hardlinks(project: str) -> int:
+def unshare_hardlinks(root: str, skip_dirs: frozenset[str]) -> int:
     """Replaces files that have other hard links with copies and returns how many. A venv uv
     made on the host is hard-linked to uv's cache (pnpm links node_modules to its store), so
-    writing to it inside the sandbox would change the files every host venv runs."""
+    writing to it inside the sandbox would change the files every host venv runs.
+
+    The copy goes to an unpredictable name created with O_CREAT|O_EXCL (tempfile.mkstemp) and
+    permissions/timestamps are applied through the file descriptor. The old fixed destination
+    name "<file>.agent-sandbox-copy" was predictable: a process from an earlier sandboxed
+    session could plant a symlink with that name pointing at any host file writable by the
+    user, and shutil.copy2/copystat would then overwrite that file and mirror its permission
+    bits on the host, outside the sandbox. Directories in skip_dirs (the .git directories
+    that are read-only inside) are not walked: the sandbox cannot write them, so unsharing
+    would only rewrite host state needlessly (grant roots were not skipped at all before)."""
     copied = 0
-    for top, dirs, files in os.walk(project):
-        if top == project and ".git" in dirs:
-            dirs.remove(".git")  # read-only inside
+    skip = frozenset(os.path.realpath(p) for p in skip_dirs)
+    for top, dirs, files in os.walk(os.path.realpath(root)):
+        dirs[:] = [d for d in dirs if os.path.join(top, d) not in skip]
         for name in files:
             path = os.path.join(top, name)
             st = os.lstat(path)
             if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
-                shutil.copy2(path, path + ".agent-sandbox-copy")
-                os.replace(path + ".agent-sandbox-copy", path)
+                fd, tmp = tempfile.mkstemp(dir=top, prefix=".agent-sandbox-copy-")
+                try:
+                    with os.fdopen(fd, "wb") as dst:
+                        # O_NOFOLLOW: lstat said "regular file"; never read through a link
+                        # swapped in after the lstat (defense in depth).
+                        src = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                        with os.fdopen(src, "rb") as fsrc:
+                            shutil.copyfileobj(fsrc, dst)
+                        # Flush before setting the times: close() would otherwise flush the
+                        # buffer afterwards, and that final write resets mtime to now.
+                        dst.flush()
+                        os.fchmod(dst.fileno(), stat.S_IMODE(st.st_mode))
+                        try:
+                            os.utime(dst.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
+                        except OSError:  # fd-based utime unavailable: tmp is our own O_EXCL file
+                            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    os.replace(tmp, path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
                 copied += 1
     return copied
 
@@ -617,7 +647,11 @@ def run(argv: list[str]) -> int:
     read_write = [(p, p) for p in existing(config.get("read_write", [])) + grant_rw] + private_dirs(config.get("private", []))
     if os.path.commonpath([project, str(ROOT)]) in (project, str(ROOT)):
         notes.append(f"agent-sandbox's own directory {ROOT} overlaps the project, so it was read-only inside")
-    copied = unshare_hardlinks(project) + sum(unshare_hardlinks(p) for p in grant_rw if os.path.isdir(p))
+    # .git directories that are read-only inside never need unsharing (the sandbox cannot
+    # write them); walking them would rewrite host state, and grant roots were not skipped.
+    ro_git_dirs = frozenset((git_dir, *extra_git_ro))
+    copied = unshare_hardlinks(project, ro_git_dirs) + sum(
+        unshare_hardlinks(p, ro_git_dirs) for p in grant_rw if os.path.isdir(p))
     if copied:
         notes.append(f"replaced {copied} hard-linked files in the project with copies (e.g. a venv linked to uv's cache), "
                      "so the sandbox could not change the files they were linked to")

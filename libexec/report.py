@@ -14,11 +14,32 @@ import time
 from pathlib import Path
 
 if os.name == "nt":  # sandbox_init is Linux-only
-    GIT = shutil.which("git", path=os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git", "cmd")) or "git"
+    def _trusted_git() -> str | None:
+        """Absolute path to git from fixed install locations only. Never a bare name and never
+        shutil.which: on Windows both CreateProcess and shutil.which search the current
+        directory (the project) before PATH, so a git.exe planted by a sandboxed process in an
+        earlier session would run on the host at the next launch. The Windows launcher
+        overrides GIT with its own resolution, which also honours the `git` config setting."""
+        candidates = [os.environ.get("AGENT_SANDBOX_GIT")]
+        for var, sub in (("ProgramFiles", r"Git\cmd\git.exe"), ("ProgramFiles(x86)", r"Git\cmd\git.exe"),
+                         ("LocalAppData", r"Programs\Git\cmd\git.exe")):
+            base = os.environ.get(var)
+            if base:
+                candidates.append(os.path.join(base, sub))
+        return next((c for c in candidates if c and os.path.isfile(c)), None)
+
+    GIT = _trusted_git()
 else:
     from sandbox_init import SYSTEM_PATH
 
     GIT = shutil.which("git", path=SYSTEM_PATH) or "/usr/bin/git"  # never a git found on PATH
+
+# Config-driven commands a tampered repository would otherwise execute on the host when the
+# launcher runs git for the report: core.fsmonitor runs on `git status`, diff.external on
+# `git diff`. (Primary protection is that .git is read-only inside the sandbox; these are
+# defense in depth.)
+GIT_SAFE_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+                 "-c", "diff.external=", "-c", "core.hooksPath=" + os.devnull]
 
 REPORTS = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "agent-sandbox" / "reports"
 
@@ -31,7 +52,9 @@ def host_allowed(host: str, patterns: list[str]) -> bool:
 # ---------------------------------------------------------------- project changes (git)
 
 def _git(project: str, *args: str, stdin: str | None = None) -> str:
-    return subprocess.run([GIT, "-C", project, *args], input=stdin, capture_output=True, text=True).stdout
+    if not GIT:
+        raise RuntimeError("git not found in a trusted location; set AGENT_SANDBOX_GIT or the `git` config setting")
+    return subprocess.run([GIT, "-C", project, *GIT_SAFE_ARGS, *args], input=stdin, capture_output=True, text=True).stdout
 
 
 def _dirty(project: str) -> list[str]:
@@ -42,14 +65,18 @@ def _dirty(project: str) -> list[str]:
 
 
 def _hashes(project: str, paths: list[str]) -> dict[str, str | None]:
-    """Content id of each worktree path as git would store it (no objects are written)."""
+    """Content id of each worktree path, hashed as-is (--no-filters: a tampered repository
+    must not get its clean filters executed on the host). Compared consistently before and
+    after, so unfiltered ids are fine; no objects are written."""
     existing = [p for p in paths if os.path.isfile(os.path.join(project, p))]
-    ids = _git(project, "hash-object", "--stdin-paths", stdin="\n".join(existing) + "\n").split() if existing else []
+    ids = _git(project, "hash-object", "--no-filters", "--stdin-paths", stdin="\n".join(existing) + "\n").split() if existing else []
     return {p: dict(zip(existing, ids)).get(p) for p in paths}
 
 
 def git_snapshot(project: str) -> dict | None:
-    if subprocess.run([GIT, "-C", project, "rev-parse", "--git-dir"], capture_output=True).returncode:
+    if not GIT:
+        return None
+    if subprocess.run([GIT, "-C", project, *GIT_SAFE_ARGS, "rev-parse", "--git-dir"], capture_output=True).returncode:
         return None
     head = _git(project, "rev-parse", "-q", "--verify", "HEAD").strip() or None
     return {"head": head, "dirty": _hashes(project, _dirty(project))}
