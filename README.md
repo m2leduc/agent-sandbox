@@ -103,6 +103,26 @@ The proxy is stock software, not custom code:
      WSL VM, the Windows host, the LAN).
 - **socat** carries bytes on both sides of the Unix socket (the same bridging Anthropic's
   sandbox-runtime uses).
+- An explicit `[network] deny` list (global, or per project under
+  `[project."<path>".network]`) is checked **before** the allowlist, so a denial wins even
+  over a `*.wildcard` allow entry. Use it to declare exceptions with a comment — for
+  example `deny = ["raw.githubusercontent.com"]  # exfiltration channel` — instead of
+  relying on omission. An exact host listed in both `allow` and `deny` is a config error
+  and the launcher refuses to start; the exit report labels such blocks
+  "on the deny list".
+- The host hop (socat → Squid) is TLS with a per-session CA and server certificate
+  (`https_port` + `socat OPENSSL ...,verify=1`), so a local process that squats the
+  loopback port cannot impersonate the proxy — it would need a certificate signed by a
+  CA that exists only inside the session directory. The agent-facing hop stays plain
+  HTTP `CONNECT` on the sandbox's own loopback: no agent ever sees or trusts this CA,
+  so Antigravity, Claude, Codex, Vibe, Aider, OpenHands, etc. all work unchanged.
+- When squid is built with OpenSSL (Debian/Ubuntu: install `squid-openssl`),
+  `ssl_bump peek` reads the TLS SNI of each tunnel and `splice` keeps it end-to-end
+  encrypted (no CA is installed in any agent). The exit report then carries advisories:
+  `CONNECT` names whose SNI differs (domain fronting via a shared CDN) and tunnels that
+  carried no SNI. Without OpenSSL the proxy works as before, minus the advisories
+  (`agent-sandbox doctor` shows which build you have). Note that peek makes non-TLS
+  bytes inside a `CONNECT` tunnel fail — only HTTPS egress was ever intended.
 
 No standards body prescribes a specific proxy. [CoSAI](https://www.coalitionforsecureai.org/)
 (Coalition for Secure AI, under OASIS Open) describes the required properties in its
@@ -426,9 +446,15 @@ when host-kernel isolation matters more than speed.
   `config.toml.new`; move those two entries to `private` and add `projects`.
 - Allowlisted hosts are still exfiltration channels (for example `raw.githubusercontent.com`).
   The agent can also read the credentials it needs to run.
-- Squid checks the `CONNECT` hostname, not the TLS SNI or the HTTP `Host` header inside
-  the tunnel. On a shared CDN, domain fronting through an allowlisted name is possible.
-  Squid's `ssl_bump peek`/`splice` (Ubuntu's `squid-openssl`) can enforce matching SNI.
+- Squid checks the `CONNECT` hostname, not the TLS SNI inside the tunnel, so domain
+  fronting through an allowlisted name on a shared CDN is still *possible*; with an
+  OpenSSL squid, `ssl_bump peek` now *detects* it and the exit report carries an
+  advisory (detection, not enforcement — `bump` would require a CA trusted by every
+  agent). Plain `CONNECT` hostname checks also don't see the HTTP `Host` header.
+- The pre-seccomp socat bridges run as the same UID as the agent; hijacking one (for
+  example via `/proc/<pid>/mem`) would restore `AF_UNIX` connect. seccomp denies
+  `ptrace`/`process_vm_*`, and `agent-sandbox doctor` checks that yama `ptrace_scope`
+  is >= 1, which is what blocks `/proc/<pid>/mem` opens between same-UID processes.
 - Only HTTPS via `CONNECT` passes. Plain HTTP, SSH (`git@`), and other ports fail by
   design.
 - gVisor reports every seccomp denial as EPERM (it ignores `errnoRet`), so `clone3` is

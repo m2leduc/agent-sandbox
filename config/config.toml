@@ -97,6 +97,13 @@ ports = [443]
 # Hosts reachable from every agent. "example.com" matches exactly; "*.example.com"
 # matches subdomains only. Denied attempts are printed when the sandbox exits.
 allow = []
+# Explicit denials, checked BEFORE the allowlist: deny wins, including over "*.wildcards".
+# Use it for hosts you never want reachable, with a comment saying why (TOML comments are
+# fine inside arrays). An exact host listed in both allow and deny is a config error and
+# the launcher refuses to start. Per-project: [project."<path>".network] deny = [...]
+# deny = [
+#   "raw.githubusercontent.com",  # exfiltration channel: serves attacker-controllable content
+# ]
 
 # Extra hosts per agent, selected by the basename of the command you run.
 # Run `agent-sandbox <agent>` once and add what the exit summary reports as blocked.

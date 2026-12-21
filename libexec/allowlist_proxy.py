@@ -2,9 +2,10 @@
 
 Applies the rules of the Linux Squid config, in the same order:
   1. refuse anything that isn't CONNECT, and any port not listed;
-  2. refuse names not on the allowlist, before any DNS lookup (no DNS exfiltration through
+  2. refuse names on the explicit deny list (deny wins over the allowlist);
+  3. refuse names not on the allowlist, before any DNS lookup (no DNS exfiltration through
      the proxy);
-  3. refuse names that resolve to loopback, private, link-local or metadata addresses, and
+  4. refuse names that resolve to loopback, private, link-local or metadata addresses, and
      connect to the address that was checked (no DNS rebinding between check and connect).
 
 Each attempt is logged in the launcher's Squid logformat
@@ -23,7 +24,7 @@ from report import host_allowed
 PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 "
     "192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8").split()]
-HEAD_LIMIT = 16384
+HEAD_LIMIT = 16384  # enforced via start_server(limit=...); readuntil then raises LimitOverrunError
 TIMEOUT = 15
 
 
@@ -33,8 +34,8 @@ def is_private(address: str) -> bool:
 
 
 class AllowlistProxy:
-    def __init__(self, hosts: list[str], ports: list[int], log_path: Path):
-        self.hosts, self.ports = hosts, set(ports)
+    def __init__(self, hosts: list[str], ports: list[int], log_path: Path, deny: list[str] = ()):
+        self.hosts, self.ports, self.deny = hosts, set(ports), deny
         self.log = open(log_path, "a", buffering=1, encoding="utf-8")
         self.port = 0
         self._loop = asyncio.new_event_loop()
@@ -58,7 +59,8 @@ class AllowlistProxy:
         # Connections reset mid-tunnel are routine; asyncio would print them on the agent's
         # terminal. The access log records every connection.
         self._loop.set_exception_handler(lambda loop, context: None)
-        server = self._loop.run_until_complete(asyncio.start_server(self._client, "127.0.0.1", 0))
+        server = self._loop.run_until_complete(
+            asyncio.start_server(self._client, "127.0.0.1", 0, limit=HEAD_LIMIT))
         self.port = server.sockets[0].getsockname()[1]
         self._ready.set()
         self._loop.run_forever()
@@ -115,7 +117,10 @@ class AllowlistProxy:
         host, _, port = url.rpartition(":")
         if not port.isdigit() or int(port) not in self.ports:
             return "port"
-        if not host_allowed(host.strip("[]"), self.hosts):
+        host = host.strip("[]")
+        if host_allowed(host, self.deny):
+            return "on the deny list"
+        if not host_allowed(host, self.hosts):
             return "not allowlisted"
         return None
 

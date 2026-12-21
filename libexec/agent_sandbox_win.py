@@ -200,10 +200,13 @@ def sandbox_env(pass_env: list[str], token: str, token_file: str, proxy_url: str
     return [f"{k}={v}" for k, v in env.items()]
 
 
-def pinned_rules(hosts: list[str], ports: list[int], notes: list[str]) -> list[dict]:
+def pinned_rules(hosts: list[str], ports: list[int], notes: list[str], deny: list[str] = ()) -> list[dict]:
     """Per-container firewall rules for the addresses the allowlisted names have right now."""
     cidrs = []
     for host in hosts:
+        if report.host_allowed(host, deny):
+            notes.append(f"pinned network mode skipped {host!r}: on the deny list")
+            continue
         if host.startswith("*."):
             notes.append(f"pinned network mode cannot allow wildcard {host!r}; list the exact names instead")
             continue
@@ -315,7 +318,17 @@ def run(argv: list[str]) -> int:
         die(f"unknown network mode {mode!r} (proxy or pinned)")
     hosts = list(dict.fromkeys(network.get("allow", []) + network.get("agents", {}).get(agent, []) + grant_net.get("allow", [])))
     ports = list(dict.fromkeys(network.get("ports", [443]) + grant_net.get("ports", [])))
+    for what, value in (("[network] deny", network.get("deny", [])), ("project network deny", grant_net.get("deny", []))):
+        if not isinstance(value, list) or any(not isinstance(h, str) for h in value):
+            die(f"{what} must be an array of host strings")
+    deny = list(dict.fromkeys(network.get("deny", []) + grant_net.get("deny", [])))
+    conflict = sorted(set(hosts) & set(deny))
+    if conflict:
+        die(f"host(s) {', '.join(conflict)} appear in both allow and deny; remove them from one list "
+            "(deny is meant for exceptions to wildcards, and it wins)")
     notes = []  # go into the exit report: anything printed now would be wiped or garbled by a TUI
+    if deny:
+        notes.append("deny list: " + ", ".join(deny))
     if agent not in SHELLS and agent not in network.get("agents", {}):
         notes.append(f"no [network.agents] entry for {agent!r}; only [network].allow was reachable")
     fwd_rules, active_forwards = forward_rules(config.get("forwards", []) + grant.get("forwards", []), mode, notes)
@@ -353,7 +366,7 @@ def run(argv: list[str]) -> int:
             net = {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}}
             net_summary = "no network (empty allowlist)"
         elif mode == "proxy":
-            proxy = AllowlistProxy(hosts, ports, access_log)
+            proxy = AllowlistProxy(hosts, ports, access_log, deny)
             proxy_url = f"http://127.0.0.1:{proxy.start()}"
             # MXC's identity-less loopback proxy: WFP lets the container reach only this
             # address and port, and points its WinHTTP proxy and *_PROXY variables at it.
@@ -361,7 +374,7 @@ def run(argv: list[str]) -> int:
             net_summary = f"allowlist proxy at {proxy_url} (direct egress blocked)"
         else:
             access_log = None
-            rules = pinned_rules(hosts, ports, notes) + fwd_rules
+            rules = pinned_rules(hosts, ports, notes, deny) + fwd_rules
             net = {"egress": {"default": "deny", **({"allow": rules} if rules else {})},
                    "ingress": {"default": "deny", "hostLoopback": "deny"}}
             net_summary = f"pinned: the container firewall allows {sum(len(r['to']) for r in rules)} addresses resolved at launch"
@@ -433,7 +446,7 @@ def run(argv: list[str]) -> int:
             try:
                 r = report.build(
                     agent=agent, command=cmd, backend="mxc", platform=None, project=project, started=started,
-                    exit_code=code, allow=hosts, ports=ports,
+                    exit_code=code, allow=hosts, ports=ports, deny=deny,
                     isolation=isolation,
                     config_path=USER_CONFIG, access_log=access_log, git_start=git_start, notes=notes)
                 path = report.save(r, access_log)

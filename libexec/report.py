@@ -86,8 +86,9 @@ def git_changes(project: str, start: dict | None, limit: int = 200) -> dict | No
 
 # ---------------------------------------------------------------- network (Squid log)
 
-def network_activity(access_log: Path, allow: list[str], ports: list[int]) -> dict:
-    """Parses the agentsandbox logformat: epoch duration_ms status method url bytes_up bytes_down."""
+def network_activity(access_log: Path, allow: list[str], ports: list[int], deny: list[str] = ()) -> dict:
+    """Parses the agentsandbox logformat: epoch duration_ms status method url bytes_up bytes_down,
+    plus an optional trailing TLS SNI field (squid built with OpenSSL + ssl_bump peek)."""
     hosts, denied = {}, {}
     try:
         lines = access_log.read_text(errors="replace").splitlines()
@@ -98,12 +99,15 @@ def network_activity(access_log: Path, allow: list[str], ports: list[int]) -> di
         if len(f) < 7 or f[3] == "-":  # "-": connections without a request (readiness probe)
             continue
         ts, status, method, target = float(f[0]), f[2], f[3], f[4]
+        sni = f[7] if len(f) > 7 else None  # None: log line without the SNI field
         if status.startswith("TCP_DENIED/"):
             host, _, port = target.rpartition(":")
             if method != "CONNECT":
                 why = "plain HTTP; only HTTPS via CONNECT is allowed"
             elif not port.isdigit() or int(port) not in ports:
                 why = f"port {port} not allowed"
+            elif host_allowed(host, deny):
+                why = "on the deny list ([network].deny)"
             elif host_allowed(host, allow):
                 why = "resolves to a private, loopback or link-local address"
             else:
@@ -111,25 +115,52 @@ def network_activity(access_log: Path, allow: list[str], ports: list[int]) -> di
             d = denied.setdefault(target, {"target": target, "host": host if method == "CONNECT" else None, "reason": why, "count": 0, "first": ts})
             d["count"] += 1
         elif method == "CONNECT":
-            h = hosts.setdefault(target, {"target": target, "connections": 0, "bytes_up": 0, "bytes_down": 0, "first": ts, "last": ts})
+            h = hosts.setdefault(target, {"target": target, "connections": 0, "bytes_up": 0, "bytes_down": 0,
+                                         "first": ts, "last": ts, "snis": {}, "no_sni": 0})
             h["connections"] += 1
             h["bytes_up"] += int(f[5]) if f[5].isdigit() else 0
             h["bytes_down"] += int(f[6]) if f[6].isdigit() else 0
             h["last"] = ts
+            if sni is not None:
+                if sni == "-":
+                    h["no_sni"] += 1
+                else:
+                    h["snis"][sni] = h["snis"].get(sni, 0) + 1
     used = [t.rpartition(":")[0] for t in hosts]
     unused = [p for p in allow if not any(host_allowed(h, [p]) for h in used)]
+    # Domain-fronting advisory: the CONNECT name is allowlisted, but the TLS SNI inside the
+    # tunnel names a different host (only possible via a shared CDN; seen via ssl_bump peek).
+    mismatches, no_sni = [], []
+    for t, h in hosts.items():
+        host = t.rpartition(":")[0].lower().rstrip(".")
+        for sni, count in h["snis"].items():
+            if sni.lower().rstrip(".") != host:
+                mismatches.append({"target": t, "sni": sni, "connections": count})
+        if h["no_sni"]:
+            no_sni.append({"target": t, "connections": h["no_sni"]})
     return {"hosts": sorted(hosts.values(), key=lambda h: -h["connections"]),
             "denied": sorted(denied.values(), key=lambda d: -d["count"]),
-            "unused_allowlist": unused}
+            "unused_allowlist": unused,
+            "sni_mismatches": sorted(mismatches, key=lambda m: -m["connections"]),
+            "no_sni": sorted(no_sni, key=lambda m: -m["connections"])}
 
 
 # ---------------------------------------------------------------- assembling and rendering
 
 def build(*, agent, command, backend, platform, project, started, exit_code, isolation, allow, ports,
-          config_path, access_log: Path | None, git_start, notes) -> dict:
+          config_path, access_log: Path | None, git_start, notes, deny=()) -> dict:
     """access_log is None when no proxy saw the traffic (Windows pinned network mode)."""
     ended = time.time()
-    net = network_activity(access_log, allow, ports) if access_log else None
+    net = network_activity(access_log, allow, ports, deny) if access_log else None
+    advisories = []
+    if net:
+        for m in net["sni_mismatches"]:
+            advisories.append(f"possible domain fronting: CONNECT {m['target']} but the TLS SNI inside "
+                              f"the tunnel was {m['sni']} ({m['connections']} connections) — an allowlisted "
+                              "name is reaching a different host (shared CDN)")
+        for m in net["no_sni"]:
+            advisories.append(f"CONNECT {m['target']} carried no TLS SNI ({m['connections']} connections): "
+                              "a non-TLS protocol or an SNI-less client used the tunnel")
     suggestions = []
     missing = sorted({d["host"] for d in net["denied"] if d["reason"] == "not in allowlist" and d["host"]}) if net else []
     if missing:
@@ -139,7 +170,7 @@ def build(*, agent, command, backend, platform, project, started, exit_code, iso
         "agent": agent, "command": command, "backend": backend, "platform": platform, "project": project,
         "started": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
         "duration_s": round(ended - started), "exit_code": exit_code, "isolation": isolation,
-        "allowlist": allow, "ports": ports, "network": net,
+        "allowlist": allow, "ports": ports, "network": net, "advisories": advisories, "deny": list(deny),
         "project_changes": git_changes(project, git_start), "notes": notes, "suggestions": suggestions,
     }
 
@@ -182,6 +213,7 @@ def summary(r: dict, path: Path | None) -> list[str]:
             kinds[f["change"]] = kinds.get(f["change"], 0) + 1
         detail = f" ({', '.join(f'{n} {k}' for k, n in sorted(kinds.items()))})" if kinds else ""
         out.append(f"  project: {_n(len(changes['commits']), 'new commit')}, {_n(changes['files_total'], 'file')} changed{detail}")
+    out += [f"  advisory: {a}" for a in r.get("advisories", [])]
     out += [f"  note: {n}" for n in r["notes"]]
     out += [f"  suggestion: {s}" for s in r["suggestions"]]
     if path:
@@ -223,6 +255,8 @@ def markdown(r: dict) -> str:
         lines += [f"- {f['change']}: `{f['path']}`" for f in changes["files"]] or ["None."]
         if changes["files_total"] > len(changes["files"]):
             lines.append(f"- ... {changes['files_total'] - len(changes['files'])} more")
+    if r.get("advisories"):
+        lines += ["", "## Advisories", ""] + [f"- {a}" for a in r["advisories"]]
     if r["notes"] or r["suggestions"]:
         lines += ["", "## Notes and suggestions", ""] + [f"- {n}" for n in r["notes"]] + [f"- {s}" for s in r["suggestions"]]
     return "\n".join(lines) + "\n"

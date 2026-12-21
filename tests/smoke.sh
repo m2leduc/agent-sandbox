@@ -54,7 +54,8 @@ private = ["~/.cache/$marker"]
 pass_env = ["TERM"]
 [network]
 ports = [443]
-allow = ["example.com", "localtest.me"]   # localtest.me resolves to 127.0.0.1
+allow = ["example.com", "*.example.org", "localtest.me"]   # localtest.me resolves to 127.0.0.1
+deny = ["a.example.org"]   # explicit denial beats the "*.example.org" allow wildcard
 
 [project."$work/project"]
 read_only = ["$work/shared-ro"]
@@ -145,6 +146,9 @@ expect "launch shim refuses outside the sandbox" 126 sh -c "ln -s '$repo/hooks/s
 git init -q sub && git -C sub -c user.name=t -c user.email=t@t commit -q --allow-empty -m s && git add sub 2>/dev/null
 git -C sub config core.fsmonitor "touch '$work/fsmonitor-ran'; false" && touch sub/dirty
 expect "the exit report's git calls don't run a submodule's config" 1 sh -c "'$sandbox' -- true </dev/null; test -e '$work/fsmonitor-ran'"
+# An exact host in both allow and deny is a config error.
+sed 's/^deny = .*/deny = ["example.com"]/' "$work/config.toml" >"$work/config-conflict.toml"
+expect "allow+deny conflict refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-conflict.toml' '$sandbox' -- true </dev/null"
 
 backends=(bwrap)
 command -v runsc >/dev/null && backends+=(gvisor)
@@ -180,11 +184,13 @@ for backend in "${backends[@]}"; do
 	expect "direct egress is impossible" 7 inside "curl -sS -m 5 --noproxy '*' https://1.1.1.1"
 	expect "allowlisted host works via proxy" 0 inside "curl -fsS -m 15 -o /dev/null https://example.com"
 	expect "other hosts are refused by proxy" 56 inside "curl -sS -m 15 -o /dev/null https://pypi.org"
+	expect "deny list overrides an allow wildcard" 56 inside "curl -sS -m 15 -o /dev/null https://a.example.org"
 	expect "plain HTTP is refused" 22 inside "curl -fsS -m 15 -o /dev/null http://example.com"
 	expect "allowlisted name resolving to 127.0.0.1 is refused" 56 inside "curl -sS -m 15 -o /dev/null https://localtest.me"
 	expect "no DNS resolution inside" 2 inside "getent hosts example.com"
 	expect "nothing reaches the terminal before the agent's output" 0 sh -c "'$sandbox' --backend $backend -- python3 -c 'print(\"FIRST\")' 2>&1 </dev/null | head -1 | grep -qx FIRST"
 	expect "exit report lists the blocked host" 0 sh -c "'$sandbox' --backend $backend -- curl -s -o /dev/null https://pypi.org 2>&1 </dev/null | grep -q 'blocked: pypi.org:443' && grep -q pypi.org \"\$(ls -t '$work'/state/agent-sandbox/reports/*.md | head -1)\""
+	expect "exit report gives the deny-list reason" 0 sh -c "'$sandbox' --backend $backend -- curl -s -o /dev/null https://a.example.org 2>&1 </dev/null | grep -q 'on the deny list'"
 	expect "proxy relay errors stay off the agent's terminal" 1 sh -c "'$sandbox' --backend $backend -- python3 .probe.py tunnel_abort 2>&1 </dev/null | grep socat"
 	for probe in userns io_uring ptrace vsock x32 unix; do
 		expect "seccomp: $probe denied" 0 inside "python3 .probe.py $probe"

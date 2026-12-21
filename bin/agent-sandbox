@@ -15,6 +15,7 @@ it exits and saved under ~/.local/state/agent-sandbox/reports.
 import fnmatch
 import re
 import socket
+import ssl
 import json
 import os
 import secrets
@@ -159,6 +160,13 @@ def project_grant(config: dict, project: str) -> dict:
     return {}
 
 
+def host_list(value, what: str) -> list[str]:
+    """Validates a config host list (allow/deny entries) into a list of strings."""
+    if not isinstance(value, list) or any(not isinstance(h, str) for h in value):
+        die(f"{what} must be an array of host strings")
+    return value
+
+
 def parse_forwards(raw: list) -> list[tuple[int, str, str]]:
     """Validates [[...forwards]] entries into (listen_port, display_target, socat_target)."""
     parsed, seen = [], set()
@@ -238,57 +246,128 @@ PRIVATE_RANGES = ("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16
                   "192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::/128 ::1 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8")
 
 
-def squid_config(session: Path, port: int, hosts: list[str], ports: list[int]) -> str:
+def squid_capabilities(squid: str) -> tuple[int, bool]:
+    """(major version, built with OpenSSL). ssl_bump and the %ssl::>sni log code need
+    the OpenSSL build (Debian/Ubuntu: the squid-openssl package); the TLS proxy hop
+    itself works on any build with https_port support."""
+    out = subprocess.run([squid, "-v"], capture_output=True, text=True).stdout
+    m = re.search(r"Version (\d+)", out)
+    return (int(m.group(1)) if m else 0), "--with-openssl" in out
+
+
+def session_tls_material(session: Path) -> None:
+    """Per-session CA and server certificate for the host-side proxy hop (socat -> Squid).
+
+    A process that squats the loopback port cannot impersonate the proxy: it would need
+    a certificate signed by a CA that exists only inside this session directory. The
+    agent-facing hop stays plain HTTP CONNECT on the sandbox's own loopback, so no agent
+    ever sees or needs to trust this CA. The CA key never enters session/pub (the only
+    directory mounted into the sandbox).
+    """
+    openssl = system_tool("openssl")
+    if not openssl:
+        die(f"openssl is not installed in {SYSTEM_PATH} (required for the proxy's TLS hop)")
+
+    def run(*args: str) -> None:
+        r = subprocess.run([openssl, *args], capture_output=True, text=True)
+        if r.returncode:
+            die(f"openssl {' '.join(args)} failed:\n{r.stderr.strip()}")
+
+    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "2",
+        "-subj", "/CN=agent-sandbox session CA",
+        "-keyout", str(session / "ca.key"), "-out", str(session / "ca.crt"))
+    run("req", "-newkey", "rsa:2048", "-nodes", "-sha256", "-subj", "/CN=127.0.0.1",
+        "-keyout", str(session / "squid.key"), "-out", str(session / "squid.csr"))
+    (session / "squid.ext").write_text(
+        "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+    run("x509", "-req", "-in", str(session / "squid.csr"), "-CA", str(session / "ca.crt"),
+        "-CAkey", str(session / "ca.key"), "-CAcreateserial", "-days", "2", "-sha256",
+        "-extfile", str(session / "squid.ext"), "-out", str(session / "squid.crt"))
+    for name in ("ca.key", "squid.key"):
+        os.chmod(session / name, 0o600)
+    for name in ("squid.csr", "squid.ext", "ca.srl"):
+        (session / name).unlink(missing_ok=True)
+
+
+def squid_config(session: Path, port: int, hosts: list[str], ports: list[int], deny: list[str],
+                 sni: bool, legacy_tls: bool) -> str:
     exact = [h for h in hosts if not h.startswith("*.")] or ["agent-sandbox.invalid"]
     subdomains = [re.escape(h[1:]) + "$" for h in hosts if h.startswith("*.")] or [r"\.agent-sandbox\.invalid$"]
     (session / "allow-exact.txt").write_text("\n".join(exact) + "\n")
     (session / "allow-subdomains.txt").write_text("\n".join(subdomains) + "\n")
+    # Explicit deny list: checked before the allowlist, so deny wins even over "*.wildcards".
+    deny_acls = deny_rules = ""
+    deny_exact = [h for h in deny if not h.startswith("*.")]
+    deny_subdomains = [re.escape(h[1:]) + "$" for h in deny if h.startswith("*.")]
+    if deny_exact:
+        (session / "deny-exact.txt").write_text("\n".join(deny_exact) + "\n")
+        deny_acls += f'acl denied_exact dstdomain -n "{session}/deny-exact.txt"\n'
+        deny_rules += "http_access deny denied_exact\n"
+    if deny_subdomains:
+        (session / "deny-subdomains.txt").write_text("\n".join(deny_subdomains) + "\n")
+        deny_acls += f'acl denied_subdomains dstdom_regex -n -i "{session}/deny-subdomains.txt"\n'
+        deny_rules += "http_access deny denied_subdomains\n"
+    # Squid 6 renamed the https_port certificate options to tls-*; 5.x spells them cert=/key=.
+    cert_opt, key_opt = ("cert", "key") if legacy_tls else ("tls-cert", "tls-key")
+    logformat = "logformat agentsandbox %ts.%03tu %tr %Ss/%03>Hs %rm %ru %>st %<st" + (" %ssl::>sni" if sni else "")
+    # peek reads the TLS ClientHello (SNI) for the exit report's domain-fronting advisories,
+    # then splice keeps the tunnel end-to-end encrypted: no CA is installed in any agent.
+    # Non-TLS bytes inside a CONNECT tunnel fail the peek; only HTTPS egress was intended.
+    bump = "acl step1 at_step SslBump1\nssl_bump peek step1\nssl_bump splice all\n" if sni else ""
     return f"""
-http_port 127.0.0.1:{port}
+https_port 127.0.0.1:{port} {cert_opt}={session}/squid.crt {key_opt}={session}/squid.key
 pid_filename {session}/squid.pid
 cache_log {session}/cache.log
-logformat agentsandbox %ts.%03tu %tr %Ss/%03>Hs %rm %ru %>st %<st
+{logformat}
 access_log stdio:{session}/access.log agentsandbox
 coredump_dir {session}
 netdb_filename none
 cache deny all
 shutdown_lifetime 0 seconds
 httpd_suppress_version_string on
+request_header_max_size 16 KB
 
 acl CONNECT method CONNECT
 acl allowed_ports port {" ".join(map(str, ports))}
 acl allowed_exact dstdomain -n "{session}/allow-exact.txt"
 acl allowed_subdomains dstdom_regex -n -i "{session}/allow-subdomains.txt"
 acl private_dst dst {PRIVATE_RANGES}
-
+{deny_acls}{bump}
 # Order matters: the name check comes first so non-allowlisted names are never resolved
 # (no DNS exfiltration through the proxy); dst then resolves allowlisted names only.
+# The deny list is checked before the allowlist: an explicit denial always wins.
 http_access deny !CONNECT
 http_access deny !allowed_ports
-http_access deny !allowed_exact !allowed_subdomains
+{deny_rules}http_access deny !allowed_exact !allowed_subdomains
 http_access deny private_dst
 http_access allow localhost
 http_access deny all
 """
 
 
-def start_proxy(session: Path, hosts: list[str], ports: list[int]) -> list[subprocess.Popen]:
-    """Squid (CONNECT allowlist) on a private loopback port, exposed to the sandbox only via a
-    Unix socket that socat forwards to it."""
+def start_proxy(session: Path, hosts: list[str], ports: list[int], deny: list[str],
+                sni: bool, legacy_tls: bool) -> list[subprocess.Popen]:
+    """Squid (CONNECT allowlist) on a private loopback port, spoken TLS with a per-session
+    certificate, exposed to the sandbox only via a Unix socket that socat forwards to it."""
     squid = system_tool("squid")
+    session_tls_material(session)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     conf = session / "squid.conf"
-    conf.write_text(squid_config(session, port, hosts, ports))
+    conf.write_text(squid_config(session, port, hosts, ports, deny, sni, legacy_tls))
     log = open(session / "proxy.err", "w")
     procs = [subprocess.Popen([squid, "-N", "-f", str(conf)], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)]
+    # Readiness means a full TLS handshake against the session CA, not a bare TCP connect:
+    # it proves the listener is our Squid and not a process that squatted the port.
+    ctx = ssl.create_default_context(cafile=str(session / "ca.crt"))
     for _ in range(200):
         if procs[0].poll() is not None:
             break
         try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
-            break
+            with socket.create_connection(("127.0.0.1", port), timeout=0.1) as raw:
+                with ctx.wrap_socket(raw, server_hostname="127.0.0.1"):
+                    break
         except OSError:
             time.sleep(0.05)
     else:
@@ -296,7 +375,8 @@ def start_proxy(session: Path, hosts: list[str], ports: list[int]) -> list[subpr
     if procs[0].poll() is not None:
         die(f"squid failed to start:\n{(session / 'proxy.err').read_text()}{_tail(session / 'cache.log')}")
     sock = session / "pub" / "proxy.sock"
-    procs.append(subprocess.Popen([system_tool("socat"), f"UNIX-LISTEN:{sock},fork,mode=600", f"TCP:127.0.0.1:{port}"],
+    procs.append(subprocess.Popen([system_tool("socat"), f"UNIX-LISTEN:{sock},fork,mode=600",
+                                   f"OPENSSL:127.0.0.1:{port},cafile={session}/ca.crt,verify=1"],
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True))
     for _ in range(100):
         if sock.exists():
@@ -410,7 +490,7 @@ def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env:
         # Sandbox crashes surface only as "urpc ... EOF"; the cause is in these logs.
         f"--debug-log={session / 'runsc-logs'}/", f"--panic-log={session / 'runsc-logs' / 'panic.log'}",
         *(["--debug", "--strace"] if verbose else []),
-        f"--root={session / 'runsc'}", "run", "--bundle", str(bundle), f"agent-sandbox-{session.name}",
+        f"--root={session / 'runsc'}", "run", "--bundle", str(bundle), session.name,
     ]
 
 
@@ -473,7 +553,7 @@ def run(argv: list[str]) -> int:
         die(f"unknown backend {backend!r}")
     if config.get("devices", []) and backend != "bwrap":
         die('devices are supported only with backend = "bwrap"')
-    for tool in ("bwrap" if backend == "bwrap" else "runsc", "socat", "squid"):
+    for tool in ("bwrap" if backend == "bwrap" else "runsc", "socat", "squid", "openssl"):
         if not system_tool(tool):
             die(f"{tool} is not installed in {SYSTEM_PATH} (see README); PATH is not searched")
 
@@ -485,6 +565,12 @@ def run(argv: list[str]) -> int:
     grant_net = grant.get("network", {})
     hosts = list(dict.fromkeys(network.get("allow", []) + network.get("agents", {}).get(agent, []) + grant_net.get("allow", [])))
     ports = list(dict.fromkeys(network.get("ports", [443]) + grant_net.get("ports", [])))
+    deny = list(dict.fromkeys(host_list(network.get("deny", []), "[network] deny")
+                             + host_list(grant_net.get("deny", []), "project network deny")))
+    conflict = sorted(set(hosts) & set(deny))
+    if conflict:
+        die(f"host(s) {', '.join(conflict)} appear in both allow and deny; remove them from one list "
+            "(deny is meant for exceptions to wildcards, and it wins)")
     forwards = parse_forwards(config.get("forwards", []) + grant.get("forwards", []))
     # Notices go into the exit report: anything printed now would be wiped or garbled by a TUI.
     notes = []
@@ -492,6 +578,8 @@ def run(argv: list[str]) -> int:
         notes.append(f"no [network.agents] entry for {agent!r}; only [network].allow was reachable")
     if forwards:
         notes.append("forwards: " + ", ".join(f"127.0.0.1:{listen} -> {target}" for listen, target, _ in forwards))
+    if deny:
+        notes.append("deny list: " + ", ".join(deny))
 
     cwd = os.path.realpath(os.getcwd())
     grant_rw = existing(grant.get("read_write", []))
@@ -510,9 +598,12 @@ def run(argv: list[str]) -> int:
         notes.append(f"replaced {copied} hard-linked files in the project with copies (e.g. a venv linked to uv's cache), "
                      "so the sandbox could not change the files they were linked to")
 
+    # mkdtemp directly in the runtime dir: a fixed-name intermediate directory in a
+    # world-writable parent (plain /tmp when XDG_RUNTIME_DIR is unset) could be pre-created
+    # or symlinked by another local user, letting them substitute session files (proxy
+    # socket, token, seccomp filters, TLS keys).
     runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
-    Path(runtime, "agent-sandbox").mkdir(mode=0o700, exist_ok=True)
-    session = Path(tempfile.mkdtemp(prefix="s-", dir=Path(runtime, "agent-sandbox")))
+    session = Path(tempfile.mkdtemp(prefix="agent-sandbox-", dir=runtime))
     (session / "pub").mkdir()
     token = secrets.token_hex(16)
     (session / "pub" / "token").write_text(token + "\n")
@@ -526,7 +617,11 @@ def run(argv: list[str]) -> int:
     started = time.time()
     pass_fds, host_procs, status_r, code, platform = (), [], None, None, None
     try:
-        host_procs = start_proxy(session, hosts, ports)
+        major, openssl_build = squid_capabilities(system_tool("squid"))
+        if hosts and not openssl_build:
+            notes.append("SNI inspection unavailable (squid built without OpenSSL; Debian/Ubuntu: "
+                         "install squid-openssl), so the exit report cannot flag domain fronting")
+        host_procs = start_proxy(session, hosts, ports, deny, sni=openssl_build, legacy_tls=major < 6)
         fwd_procs, sandbox_forwards = start_forwards(session, forwards)
         host_procs += fwd_procs
         if sandbox_forwards:
@@ -603,7 +698,7 @@ def run(argv: list[str]) -> int:
             try:
                 r = report.build(
                     agent=agent, command=cmd, backend=backend, platform=platform, project=project, started=started,
-                    exit_code=128 - code if code < 0 else code, allow=hosts, ports=ports,
+                    exit_code=128 - code if code < 0 else code, allow=hosts, ports=ports, deny=deny,
                     isolation=isolation,
                     config_path=USER_CONFIG, access_log=session / "access.log", git_start=git_start, notes=notes)
                 path = report.save(r, session / "access.log")
@@ -622,6 +717,21 @@ def doctor() -> int:
     row("python", sys.version_info >= (3, 11), sys.version.split()[0])
     abi = landlock_abi()
     row("landlock", abi >= 2, f"ABI {abi}" + ("" if abi >= 4 else "  (no TCP port rules; needs Linux >= 6.7)") if abi else "unavailable")
+    # The pre-seccomp socat bridges run as the same UID as the agent; yama scope >= 1 is
+    # what stops the agent opening their /proc/<pid>/mem and hijacking their AF_UNIX capability.
+    yama = Path("/proc/sys/kernel/yama/ptrace_scope")
+    try:
+        scope = yama.read_text().strip()
+    except OSError:
+        scope = None
+    if scope is None:
+        row("yama ptrace_scope", False, "unreadable or yama LSM not enabled: same-UID processes can open "
+            "each other's /proc/<pid>/mem, so the proxy bridges could be hijacked")
+    else:
+        ok = scope in ("1", "2", "3")
+        row("yama ptrace_scope", ok, scope + (" — same-UID /proc/<pid>/mem access blocked" if ok else
+            " — same-UID processes can open each other's /proc/<pid>/mem; the pre-seccomp socat "
+            "bridges could be hijacked (ptrace/process_vm_* are seccomp-denied, /proc/<pid>/mem is not)"))
     bwrap = system_tool("bwrap")
     if bwrap:
         probe = subprocess.run([bwrap, "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True, text=True)
@@ -638,6 +748,12 @@ def doctor() -> int:
         row("libseccomp (python)", False, "sudo apt install python3-seccomp")
     squid = system_tool("squid")
     row("squid", bool(squid), subprocess.run([squid, "-v"], capture_output=True, text=True).stdout.splitlines()[0] if squid else f"not in {SYSTEM_PATH}: sudo apt install squid")
+    if squid:
+        major, openssl_build = squid_capabilities(squid)
+        row("squid ssl_bump (SNI advisory)", openssl_build,
+            f"OpenSSL build (v{major}): peek/splice SNI advisories enabled" if openssl_build
+            else f"no OpenSSL (v{major}): install squid-openssl for domain-fronting advisories")
+    row("openssl", bool(system_tool("openssl")), system_tool("openssl") or f"not in {SYSTEM_PATH}: required for the proxy's TLS hop")
     row("socat", bool(system_tool("socat")), system_tool("socat") or f"not in {SYSTEM_PATH}: sudo apt install socat")
     runsc = system_tool("runsc")
     if runsc:

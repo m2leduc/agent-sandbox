@@ -17,10 +17,18 @@ can read it, you are on the user's own machine, not in a cloud sandbox.
 - **Filesystem:** only the current project (its git root) is writable, except its `.git`,
   which is read-only: you can read history and diffs but cannot commit, stage, stash, or
   change git config or hooks. Leave your changes in the working tree for the user to review
-  and commit. Package caches such as `~/.cache/uv` and `~/.npm` are the sandbox's own. `$HOME` is an empty
-  scratch directory, except for the agent's own state and the read-only tools that are
-  mounted into it. `/tmp` and `/var/tmp` are private, RAM-backed, and discarded on exit. `~/.ssh`, cloud credentials,
-  other projects, and Windows drives (`/mnt/c`) are not mounted.
+  and commit. **agent-sandbox's own directory is always read-only inside, even when it is
+  the current project**, and so are pinned files such as this one: the sandbox tooling
+  cannot be edited from within — make those changes on the host, outside the sandbox, and
+  hand them over as a patch. Package caches such as `~/.cache/uv` and `~/.npm` are the
+  sandbox's own. `$HOME` is an empty scratch directory, except for the agent's own state
+  and the read-only tools that are mounted into it. **`/tmp`, `/var/tmp` and `$HOME` are
+  private to this session and are NOT shared with the host user**: files written there
+  never reach the user and are discarded when the session exits. To hand the user a file,
+  put it in the project working tree or in a host-mounted writable directory (for example
+  `~/.vibe`, or another `read_write` entry in `~/.config/agent-sandbox/config.toml`) —
+  never in `/tmp` or `$HOME`. `~/.ssh`, cloud credentials, other projects, and Windows
+  drives (`/mnt/c`) are not mounted.
 - **Network:** there is no direct internet access. HTTPS goes through a proxy
   (`HTTPS_PROXY=http://127.0.0.1:3128`) that only allows hosts on the user's allowlist.
   Plain HTTP, other ports, and hosts that resolve to private or loopback addresses are
@@ -39,8 +47,9 @@ can read it, you are on the user's own machine, not in a cloud sandbox.
   `~/.vibe/hooks.toml`, `~/.codex/AGENTS.md`, `~/.vibe/AGENTS.md`, and any
   `.amp/plugins`, `.openhands/hooks.json`, `.codex/hooks.json`, or `.vibe/hooks.toml` you
   might add to a project.
-- A "Read-only file system" or "Permission denied" error outside the project directory is
-  intended. Put the files inside the project, or ask the user.
+- A "Read-only file system" or "Permission denied" error outside the project directory —
+  or inside it when the project is agent-sandbox itself — is intended. Put the files inside
+  the project or in a host-mounted writable directory, or ask the user.
 - Under the gVisor backend you appear as `root`. This root has no privileges on the host,
   so do not take it as permission to change system configuration.
 - Unix domain sockets cannot be created (`socket(AF_UNIX)` fails with EPERM); pipes and
