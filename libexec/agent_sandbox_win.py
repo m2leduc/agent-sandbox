@@ -311,6 +311,12 @@ def run(argv: list[str]) -> int:
     agent = Path(cmd[0]).stem.lower()
     project = project_root()
     grant = project_grant(config, project)
+    agents_cfg = config.get("agent", {})
+    if not isinstance(agents_cfg, dict):
+        die("[agent] in config.toml must be a table of per-agent tables, keyed by command basename")
+    agent_grant = agents_cfg.get(agent, {})
+    if not isinstance(agent_grant, dict):
+        die(f"[agent.{agent!r}] in config.toml must be a table")
     network = config.get("network", {})
     grant_net = grant.get("network", {})
     mode = mode_override or network.get("mode", "proxy")
@@ -352,7 +358,15 @@ def run(argv: list[str]) -> int:
 
     grant_rw = existing(grant.get("read_write", []))
     grant_ro = existing(grant.get("read_only", []))
-    pass_env = config.get("pass_env", []) + grant.get("pass_env", [])
+    for what, value in (("pass_env", config.get("pass_env", [])),
+                        ("project pass_env", grant.get("pass_env", [])),
+                        (f"[agent.{agent!r}] pass_env", agent_grant.get("pass_env", []))):
+        if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+            die(f"{what} must be an array of strings")
+    # Union composition, like hosts: global + project grant + per-agent table; default-deny
+    # against the host environment with wildcards, launcher session variables always added.
+    pass_env = list(dict.fromkeys(
+        config.get("pass_env", []) + grant.get("pass_env", []) + agent_grant.get("pass_env", [])))
     read_write = [p for p in existing(config.get("read_write", [])) + grant_rw if not within(p, [project])] + [project]
     read_only = existing(config.get("read_only", [])) + grant_ro + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub)]
     proxy, code, started = None, None, time.time()

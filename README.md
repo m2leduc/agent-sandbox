@@ -145,6 +145,8 @@ nono can still run *inside* this sandbox as an extra layer.
 
 ```sh
 sudo apt install bubblewrap python3 python3-seccomp squid socat git curl
+sudo apt install squid-openssl       # OpenSSL build of squid: enables the ssl_bump SNI
+                                     # advisories (replaces the stock gnutls build)
 sudo systemctl disable --now squid   # agent-sandbox starts its own Squid per session
 # optional, for --backend gvisor (official apt repo):
 curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
@@ -154,6 +156,19 @@ sudo apt update && sudo apt install runsc
 ./install.sh          # re-runnable; never overwrites files you edited (writes *.new)
 tests/smoke.sh        # verifies every boundary on this machine
 ```
+
+Host notes:
+
+- **AppArmor (Ubuntu 24.04+):** Ubuntu restricts unprivileged user namespaces by default
+  (`kernel.apparmor_restrict_unprivileged_userns=1`); its shipped AppArmor profile allows
+  `bwrap`, so no extra profile is needed. On custom kernels or policies, make sure bwrap is
+  permitted or it fails with "No permissions to create new namespace" — `agent-sandbox
+  doctor` prints a note when the sysctl is set. WSL2 has no AppArmor at all.
+- **Verifying Landlock on WSL2:** securityfs is not mounted there, so
+  `/sys/kernel/security/lsm` does not exist. Use `agent-sandbox doctor` (it probes the
+  Landlock syscall directly) or `dmesg | grep -i landlock` ("landlock: Up and running").
+  Without `squid-openssl`, everything works except the SNI advisories — `doctor` shows
+  which squid build you have.
 
 The launcher runs on the system `/usr/bin/python3` (3.11+, for `tomllib`) so it sees
 `python3-seccomp`. Every tool it runs (`bwrap`, `runsc`, `squid`, `socat`, `git`) is
@@ -198,6 +213,9 @@ working *on* this repo don't load it. `install.sh` places it at:
 - Codex: `~/.codex/AGENTS.md`
 - Mistral Vibe: `~/.vibe/AGENTS.md`
 - Aider: `read: [~/.config/agent-sandbox/AGENTS.md]` in `~/.aider.conf.yml`
+- Google Antigravity: launch shim `~/.local/share/agent-sandbox/shims/agy` — invoke it as
+  `agy`; the `[network.agents]` key and the shim name must match the command basename
+  (no hook API; the shim refuses to start it outside the sandbox)
 
 ## Configuration
 
@@ -206,7 +224,17 @@ On Linux, the launcher reads `AGENT_SANDBOX_CONFIG` if set, otherwise
 bundled `config/config.toml`. It does **not** merge configuration files or discover a
 workspace's config. This file holds the backend, read-only and read-write paths, device
 allowlist, environment pass-through, and network allowlist (global and per agent). Use
-the [session report](#session-reports) to tune it. Inside:
+the [session report](#session-reports) to tune it.
+
+Per-agent settings are keyed by the **basename of the command as you invoke it**: running
+`agent-sandbox agy` selects `[network.agents] agy` and `[agent."agy"]`, and the launch
+shim must be named `agy` too. Hosts, ports and env patterns **compose as a union** —
+global list + per-agent table + per-project grant, deduplicated; TOML tables do not
+override or inherit from each other (the deny list is the exception mechanism: it wins).
+Environment pass-through is default-deny against the host environment with shell
+wildcards: only matched variables pass, plus the launcher's own session variables
+(`HOME`, `PATH`, `*_PROXY`, `AGENT_SANDBOX_*`). Per-agent env lives in
+`[agent."<basename>"] pass_env = [...]`. Inside:
 
 - Only the project is writable: the nearest directory above the current one that has a
   `.git`. Outside a git repository the launcher refuses to start (run `git init` first), so
@@ -476,6 +504,43 @@ outside and allowed inside. On a WSL2 machine (kernel 6.6.87.2), the bwrap backe
 passed and gVisor systrap crashed as described above. The orb reproduces that crash by
 holding a seccomp listener the way WSL's init does, and the full suite passes there with
 the automatic ptrace fallback. Run `tests/smoke.sh` on your machine to confirm.
+
+## Future directions
+
+Collected from hardening checklists written for other designs (notably Envoy-based agent
+sandboxes); each item notes why it is or is not in this project. Host prerequisites such
+as AppArmor and WSL2 Landlock verification live in the install notes above.
+
+- **Envoy vs Squid.** This project uses Squid + socat, not Envoy. Envoy's Dynamic Forward
+  Proxy and RBAC/route model have no direct equivalent; the `dstdomain`/`dstdom_regex` ACLs
+  plus the explicit deny list cover the same allowlist goals. If Envoy is ever adopted,
+  keep the invariants that matter: UDS-only bridge into the sandbox, default-deny,
+  unprivileged proxy, structured access logs.
+- **`bwrap --new-session`: deliberately not used.** It calls setsid(), detaching the
+  sandbox from the terminal's session — Ctrl-C would no longer reach interactive agents
+  (the launcher relies on that today). TIOCSTI is already denied by the seccomp policy,
+  and kernels >= 6.2 disable TIOCSTI by default (`CONFIG_LEGACY_TIOCSTI=n`), so the
+  marginal gain is ~zero. The smoke test probes TIOCSTI on a real tty.
+- **Landlock ABI roadmap.** Current code handles up to ABI 6 (IPC scoping) and caps
+  `handled_fs` at 16 bits. Newer ABIs worth adopting when kernels ship them: ABI 9
+  `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (restrict pathname UNIX-socket connects — grant it
+  only on the session directory; a small extension to `apply_landlock`), ABI 10 UDP
+  bind/connect rules, ABI 12 capability and namespace permission rules. Also worth fixing:
+  assert a maximum known ABI so a future right bit fails closed instead of silently open.
+- **Proxy/sandbox lifecycle coupling.** Implemented as an in-launcher watchdog:
+  `wait_for_child` polls Squid and its socat bridge while the agent runs and kills the
+  agent if either exits mid-session — fail-closed process termination, not just
+  fail-closed egress. Forward bridges are deliberately not watched (losing one only
+  removes that grant). A `systemd --user` scope remains the alternative on hosts that
+  have systemd; WSL2 often lacks it, which is why the watchdog lives in the launcher.
+- **CLI-specific caps.** Vibe's `outside_workdir = "deny"`, `--max-turns`, `--max-price`
+  and equivalents for other CLIs are user-side config (`~/.vibe/config.toml` etc.), not
+  launcher-enforced; the guard hooks already deny all tool calls outside the sandbox.
+  Per-agent env now exists as `[agent."<basename>"] pass_env = [...]` (union with the
+  global list and per-project grants; see Configuration).
+- **Domain fronting enforcement.** Detection only (the ssl_bump peek advisory). Enforcement
+  via `ssl_bump bump` would require a CA trusted by every agent's TLS stack — declined for
+  compatibility; SNI/Host matching inside the tunnel remains unenforced.
 
 ## Windows
 

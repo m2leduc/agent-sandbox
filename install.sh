@@ -50,7 +50,7 @@ if ! grep -qF "$guidance" "$HOME/.aider.conf.yml" 2>/dev/null; then
 	fi
 fi
 
-for agent in aider openhands codex vibe; do
+for agent in aider agy codex openhands vibe; do
 	put "$repo/hooks/shims/require-sandbox" "$shims/$agent" 755
 done
 line="export PATH=\"$shims:\$PATH\"  # agent-sandbox launch guards"

@@ -60,6 +60,8 @@ deny = ["a.example.org"]   # explicit denial beats the "*.example.org" allow wil
 [project."$work/project"]
 read_only = ["$work/shared-ro"]
 pass_env = ["SMOKE_PROJECT_VAR"]
+[agent."sh"]
+pass_env = ["SMOKE_AGENT_VAR"]
 [[project."$work/project".forwards]]
 listen = 15432
 target = "127.0.0.1:$tcp_host_port"
@@ -116,6 +118,8 @@ EOF
 export AGENT_SANDBOX_CONFIG="$work/config.toml"
 export XDG_STATE_HOME="$work/state"   # keep session reports out of your real report directory
 export SMOKE_PROJECT_VAR="granted-by-project"
+export SMOKE_AGENT_VAR="granted-by-agent"
+export SMOKE_DENIED_VAR="should-not-pass"
 cd "$work/project" || exit 1
 failures=0
 
@@ -159,6 +163,8 @@ for backend in "${backends[@]}"; do
 	expect "project is writable" 0 inside "touch '$work/project/f'"
 	expect "project read_only grant is readable and not writable" 0 inside "grep -qx shared-ok '$work/shared-ro/data.txt' && ! touch '$work/shared-ro/w'"
 	expect "project pass_env grant passes through" 0 inside "[ \"\$SMOKE_PROJECT_VAR\" = granted-by-project ]"
+	expect "per-agent pass_env passes through" 0 inside "[ \"\$SMOKE_AGENT_VAR\" = granted-by-agent ]"
+	expect "unlisted env var does not pass through" 0 inside "[ -z \"\$SMOKE_DENIED_VAR\" ]"
 	expect "TCP forward reaches host port via sandbox loopback" 0 inside "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", 15432), 5); assert s.recv(32) == b\"PG-TCP-OK\\n\"'"
 	expect "Unix socket forward reaches host socket via sandbox loopback" 0 inside "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", 15433), 5); assert s.recv(32) == b\"PG-UNIX-OK\\n\"'"
 	expect "unforwarded host loopback port is still unreachable" 1 inside "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", $blocked_host_port), 2)'"
@@ -198,6 +204,27 @@ for backend in "${backends[@]}"; do
 	expect "seccomp: threads still work" 0 inside "python3 .probe.py threads"
 	expect "seccomp: socketpair still works" 0 inside "python3 .probe.py socketpair"
 	expect "seccomp: TIOCSTI denied (on a real tty)" 0 script -qec "$sandbox --backend $backend -- python3 .probe.py tiocsti" /dev/null
+	# watchdog: proxy death mid-session kills the agent (fail-closed), exit 137 = 128+SIGKILL.
+	# Race guard: the agent writes a marker in the project dir (visible on both sides of the
+	# bind mount) only once it actually executes — strictly after start_proxy's TLS readiness
+	# probe finished and the watchdog loop began. Killing squid before that makes start_proxy
+	# itself die (exit 1) instead of the watchdog reacting.
+	rm -f "$work/project/agent-started"
+	"$sandbox" --backend "$backend" -- sh -c "touch '$work/project/agent-started'; sleep 30" </dev/null >"$work/wd.out" 2>&1 &
+	wd_pid=$!
+	sq_pid=""
+	for _ in $(seq 1 300); do
+		sq_pid=$(pgrep -P "$wd_pid" -x squid | head -1)
+		[ -n "$sq_pid" ] && [ -f "$work/project/agent-started" ] && break
+		sleep 0.1
+	done
+	[ -n "$sq_pid" ] && kill "$sq_pid"
+	wait "$wd_pid"; wd_code=$?
+	if [ "$wd_code" = 137 ] && grep -q 'proxy died mid-session' "$work/wd.out"; then
+		echo "ok   watchdog kills the agent when the proxy dies"
+	else
+		echo "FAIL watchdog (exit $wd_code, squid '$sq_pid', marker $([ -f "$work/project/agent-started" ] && echo yes || echo no))"; sed 's/^/     /' "$work/wd.out" | head -8; failures=$((failures+1))
+	fi
 	if [ "$backend" = bwrap ]; then
 		expect "Landlock blocks writes the mounts allow" 1 inside "touch /run/landlock-test"
 	fi

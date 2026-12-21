@@ -105,21 +105,31 @@ allow = []
 #   "raw.githubusercontent.com",  # exfiltration channel: serves attacker-controllable content
 # ]
 
-# Extra hosts per agent, selected by the basename of the command you run.
-# Run `agent-sandbox <agent>` once and add what the exit summary reports as blocked.
+# Extra hosts per agent, selected by the BASENAME of the command as you invoke it
+# (e.g. key "agy" if you run `agent-sandbox agy`). Run `agent-sandbox <agent>` once and
+# add what the exit summary reports as blocked. Keys compose as a union with
+# [network].allow and any per-project grant — there is no override or inheritance.
 [network.agents]
 amp = ["ampcode.com", "*.ampcode.com"]
 aider = [
   "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
   "api.deepseek.com", "pypi.org", "raw.githubusercontent.com",
 ]
+agy = ["antigravity-unleash.goog", "*.googleapis.com", "*.googleusercontent.com", "*.gstatic.com"]
+codex = ["api.openai.com", "auth.openai.com", "chatgpt.com"]
 openhands = [
   "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
   "llm-proxy.app.all-hands.dev", "app.all-hands.dev", "raw.githubusercontent.com",
 ]
-codex = ["api.openai.com", "auth.openai.com", "chatgpt.com"]
 vibe = ["api.mistral.ai", "console.mistral.ai", "chat.mistral.ai"]
 # `agent-sandbox` with no command (or bash/zsh) opens a shell with only [network].allow.
+
+# Per-agent environment pass-through, keyed by the same command basename. Composes as a
+# union with the global pass_env above and any per-project grant; matching uses shell
+# wildcards. Everything not matched is dropped, except the launcher's own session
+# variables (HOME, PATH, *_PROXY, AGENT_SANDBOX_*).
+# [agent."agy"]
+# pass_env = ["AGY_*", "GOOGLE_*"]
 
 # Per-project grants, matched by the resolved git root (kept here, never inside a repo).
 # Uncomment and adjust the path to grant extra read-only folders, env vars, hosts, or

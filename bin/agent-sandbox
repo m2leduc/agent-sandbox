@@ -530,6 +530,24 @@ def report_runsc_failure(session: Path, verbose: bool) -> bool:
     return True
 
 
+def wait_for_child(child: subprocess.Popen, proxy_procs: list[subprocess.Popen], notes: list[str]) -> tuple[int, bool]:
+    """Waits for the sandboxed child. If a proxy process (Squid or its socat bridge) exits
+    mid-session the agent would keep running with dead egress, so kill it instead:
+    fail-closed process termination, not just fail-closed network. Forward bridges are not
+    watched — losing one only removes that grant. Returns (exit_code, killed_by_watchdog).
+    """
+    while True:
+        try:
+            return child.wait(timeout=0.5), False
+        except subprocess.TimeoutExpired:
+            if any(p.poll() is not None for p in proxy_procs):
+                notes.append("proxy died mid-session; agent killed (fail-closed)")
+                child.kill()
+                return child.wait(), True
+        except KeyboardInterrupt:
+            continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
+
+
 def run(argv: list[str]) -> int:
     backend, verbose = None, False
     while argv and argv[0].startswith("-"):
@@ -561,6 +579,12 @@ def run(argv: list[str]) -> int:
     agent = os.path.basename(cmd[0])
     project = project_root(config.get("projects", []))
     grant = project_grant(config, project)
+    agents_cfg = config.get("agent", {})
+    if not isinstance(agents_cfg, dict):
+        die("[agent] in config.toml must be a table of per-agent tables, keyed by command basename")
+    agent_grant = agents_cfg.get(agent, {})
+    if not isinstance(agent_grant, dict):
+        die(f"[agent.{agent!r}] in config.toml must be a table")
     network = config.get("network", {})
     grant_net = grant.get("network", {})
     hosts = list(dict.fromkeys(network.get("allow", []) + network.get("agents", {}).get(agent, []) + grant_net.get("allow", [])))
@@ -608,7 +632,14 @@ def run(argv: list[str]) -> int:
     token = secrets.token_hex(16)
     (session / "pub" / "token").write_text(token + "\n")
 
-    pass_env = config.get("pass_env", []) + grant.get("pass_env", [])
+    # Env composition is a union, like hosts: global pass_env + project grant + the
+    # per-agent [agent."<basename>"] table. All of it is default-deny against the host
+    # environment (fnmatch wildcards); the launcher's own session variables (HOME, PATH,
+    # *_PROXY, AGENT_SANDBOX_*) are always injected on top.
+    pass_env = list(dict.fromkeys(
+        host_list(config.get("pass_env", []), "pass_env")
+        + host_list(grant.get("pass_env", []), "project pass_env")
+        + host_list(agent_grant.get("pass_env", []), f"[agent.{agent!r}] pass_env")))
     tcp_ports = list(dict.fromkeys(config.get("tcp_connect_ports", []) + grant.get("tcp_connect_ports", []) + [f[0] for f in forwards]))
     env = sandbox_env(pass_env, token, backend)
     if verbose:
@@ -655,15 +686,13 @@ def run(argv: list[str]) -> int:
         child = subprocess.Popen(command, env=env, pass_fds=pass_fds)
         for fd in pass_fds:
             os.close(fd)
-        while True:
-            try:
-                code = child.wait()
-                if backend == "gvisor" and code == 128 and report_runsc_failure(session, verbose):
-                    code = None  # gVisor never started the agent: nothing to report
-                    return 128
-                return 128 - code if code < 0 else code
-            except KeyboardInterrupt:
-                continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
+        # host_procs[:2] are Squid and its socat bridge; later entries are forward bridges,
+        # which the watchdog deliberately does not watch (losing one only removes a grant).
+        code, killed = wait_for_child(child, host_procs[:2], notes)
+        if not killed and backend == "gvisor" and code == 128 and report_runsc_failure(session, verbose):
+            code = None  # gVisor never started the agent: nothing to report
+            return 128
+        return 128 - code if code < 0 else code
     finally:
         for proc in host_procs:
             proc.send_signal(signal.SIGTERM)

@@ -72,7 +72,7 @@ if (-not $conf.Contains($guidanceYaml)) {
 	}
 }
 
-foreach ($agent in 'aider', 'openhands', 'codex', 'vibe') {
+foreach ($agent in 'aider', 'agy', 'codex', 'openhands', 'vibe') {
 	Put "$repo\hooks\shims\require-sandbox.cmd" (Join-Path $shims "$agent.cmd")
 }
 
