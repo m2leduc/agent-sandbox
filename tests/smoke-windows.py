@@ -141,6 +141,17 @@ expect("project read_only grant is readable", 0, node(can(str(shared_ro / "data.
 expect("project read_only grant is not writable", 1, node(can(str(shared_ro / "w.txt"), "write")))
 expect("project pass_env grant passes through", 0, node("process.exit(process.env.SMOKE_PROJECT_VAR === 'granted-by-project' ? 0 : 1)"))
 expect("read-write config paths are writable", 0, node(can(str(work / "state-rw" / "x.txt"), "write")))
+# The container's own per-run folders must be writable (README: "%TEMP% and %LOCALAPPDATA%
+# are the container's own per-run folders"). Amp mkdirs %LOCALAPPDATA%\amp at startup; if
+# the way down to the profile folder under Packages is denied, that mkdir gets EPERM.
+expect("the container's own %TEMP% is writable", 0, node(
+    "const fs=require('fs'),p=require('path');"
+    "const f=p.join(process.env.TEMP,'agent-sandbox-smoke.txt');"
+    "fs.writeFileSync(f,'x');process.exit(fs.readFileSync(f,'utf8')==='x'?0:1)"))
+expect("the container's own %LOCALAPPDATA% accepts new folders", 0, node(
+    "const fs=require('fs'),p=require('path');"
+    "const d=p.join(process.env.LOCALAPPDATA,'agent-sandbox-smoke');"
+    "fs.mkdirSync(d,{recursive:true});process.exit(fs.existsSync(d)?0:1)"))
 expect("per-agent read_write is writable", 0, node(can(str(work / "agent-rw" / "x.txt"), "write")))
 expect("per-agent read_only is readable", 0, node(can(str(work / "agent-ro" / "data.txt"), "read")))
 expect("per-agent read_only is not writable", 1, node(can(str(work / "agent-ro" / "w.txt"), "write")))

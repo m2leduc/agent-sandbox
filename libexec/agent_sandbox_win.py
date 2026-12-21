@@ -248,9 +248,21 @@ def filesystem_policy(read_write: list[str], read_only: list[str]) -> tuple[list
             if os.path.dirname(parent) == parent:
                 break
             parent = os.path.dirname(parent)
-    # The container's own profile (TEMP, LOCALAPPDATA) is created at launch under Packages.
-    # Keeping Packages as an ancestor lets that new directory through and denies existing ones.
-    ancestors.add(os.path.join(LOCALAPPDATA, "Packages"))
+    # The container's own profile (TEMP, LOCALAPPDATA) is created at launch under
+    # Packages and must stay reachable: %TEMP%/%LOCALAPPDATA% are the container's
+    # per-run folders. Keep the whole way down from the drive root, not just Packages
+    # itself — with no granted path under AppData\Local, Local would be denied as an
+    # entry beside the way down, taking the container's own profile with it (this
+    # broke Amp's startup mkdir of %LOCALAPPDATA%\amp when the host uv/npm cache
+    # grants were removed from the config). Existing package folders are still denied
+    # below; this run's folder is created after this list is built, so it never is.
+    profile = os.path.join(LOCALAPPDATA, "Packages")
+    while True:
+        ancestors.add(profile)
+        parent = os.path.dirname(profile)
+        if parent == profile:
+            break
+        profile = parent
     keep = {os.path.normcase(p) for p in ancestors | set(granted)}
     denied = []
     for parent in sorted(ancestors):

@@ -135,5 +135,41 @@ for label, rel in (("linux", "config/config.toml"), ("windows", "config/config.w
     check(f"{label} default config: no agent state directory in the global read_write",
           not any(p in global_rw for t in agents.values() for p in t.get("read_write", [])))
 
+# --- filesystem_policy keeps the way down to the container's own profile folder
+# (Packages under LOCALAPPDATA) traversable even when no granted path sits under
+# AppData\Local. Otherwise Local itself is denied as an entry beside the way down,
+# taking the container's per-run %TEMP%/%LOCALAPPDATA% folders with it — which is
+# what broke Amp's startup mkdir of %LOCALAPPDATA%\amp when the host uv/npm cache
+# grants were removed from the config.
+with tempfile.TemporaryDirectory(prefix="agent-sandbox-policy-test-") as tmp2:
+    root = Path(tmp2)
+    local = root / "Local"
+    (local / "Packages" / "sandbox.{old-guid}").mkdir(parents=True)
+    (local / "uv" / "cache").mkdir(parents=True)
+    proj = root / "proj"
+    proj.mkdir()
+    orig_localappdata = windows.LOCALAPPDATA
+    orig_scandir = os.scandir
+    windows.LOCALAPPDATA = str(local)
+    # The ancestor walk reaches the posix root, which this test sandbox cannot list
+    # (real runs scan the host drive root fine); stub scandir outside the fake tree.
+    def fake_scandir(path):
+        if os.path.normcase(str(path)).startswith(os.path.normcase(str(root))):
+            return orig_scandir(path)
+        return iter(())
+    os.scandir = fake_scandir
+    try:
+        _, denied = windows.filesystem_policy([str(proj)], [])
+    finally:
+        os.scandir = orig_scandir
+        windows.LOCALAPPDATA = orig_localappdata
+    denied_set = {os.path.normcase(p) for p in denied}
+    check("windows: filesystem_policy still denies existing package folders and siblings",
+          os.path.normcase(str(local / "Packages" / "sandbox.{old-guid}")) in denied_set
+          and os.path.normcase(str(local / "uv")) in denied_set)
+    check("windows: filesystem_policy keeps the way down to the container profile open",
+          os.path.normcase(str(local)) not in denied_set
+          and os.path.normcase(str(local / "Packages")) not in denied_set)
+
 print("FAIL" if failures else "all ok", f"({failures} failures)" if failures else "")
 sys.exit(1 if failures else 0)
