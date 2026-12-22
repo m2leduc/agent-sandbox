@@ -1,0 +1,7 @@
+{
+  "name": "agent-sandbox-mxc",
+  "private": true,
+  "dependencies": {
+    "@microsoft/mxc-sdk": "1.0.0"
+  }
+}

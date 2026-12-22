@@ -93,9 +93,9 @@ WXC = agent_sandbox_win.wxc_exec(agent_sandbox_win.load_config())
 failures = 0
 
 
-def sandbox(*cmd: str, mode: str | None = None) -> subprocess.CompletedProcess:
+def sandbox(*cmd: str, mode: str | None = None, cwd: Path = project) -> subprocess.CompletedProcess:
     args = [sys.executable, str(LAUNCHER), *(["--network", mode] if mode else []), "--", *cmd]
-    return subprocess.run(args, cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    return subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
 
 
 def node(js: str, mode: str | None = None) -> subprocess.CompletedProcess:
@@ -193,6 +193,26 @@ expect(".git is read-only", 1, node(can(str(project / ".git" / "config"), "write
 expect("git commit inside fails (.git read-only)", lambda r: r.returncode != 0,
        sandbox("git", "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid",
                "commit", "-q", "--allow-empty", "-m", "smoke"))
+# A symlinked .git is refused: the read-only grant would follow the link while the target
+# stays writable at its real path inside the read-write tree. Needs symlink privilege
+# (Developer Mode); skipped without it.
+linkgit = work / "linkgit"
+subprocess.run(["git", "init", "-q", str(linkgit)], check=True)
+(linkgit / ".git").rename(work / "real-git")
+if os.system(f'mklink /D "{linkgit / ".git"}" "{work / "real-git"}" >NUL') == 0:
+    expect("a symlinked .git refuses to start", 1, sandbox(NODE, "-e", "0", cwd=linkgit))
+else:
+    print("skip symlinked .git test needs symlink privilege (Developer Mode)")
+# A configured read-only pin that does not exist yet inside a read-write root is refused,
+# so the agent cannot create it inside for the host tool to load later.
+cfg = (work / "config.toml").read_text()
+old_ro = f'read_only = {json.dumps([(work / "agent-ro").as_posix()])}'
+assert old_ro in cfg, "agent read_only line not found in smoke config"
+(work / "config-missing-pin.toml").write_text(
+    cfg.replace(old_ro, f'read_only = {json.dumps([(work / "agent-ro").as_posix(), (work / "agent-rw" / "missing-pin").as_posix()])}'))
+os.environ["AGENT_SANDBOX_CONFIG"] = str(work / "config-missing-pin.toml")
+expect("a missing per-agent pin inside the agent's read_write refuses to start", 1, sandbox(NODE, "-e", "0"))
+os.environ["AGENT_SANDBOX_CONFIG"] = str(work / "config.toml")
 expect("package caches are sandbox-only (env)", 0, node(
     "process.exit(process.env.UV_CACHE_DIR && process.env.npm_config_cache ? 0 : 1)"))
 expect("host uv cache is not writable", 1, node(can(str(Path(os.environ["LOCALAPPDATA"]) / "uv" / "cache" / "poison.txt"), "write")))

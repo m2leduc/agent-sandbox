@@ -26,16 +26,36 @@ function Put([string]$src, [string]$dest) {
 	}
 }
 
-foreach ($tool in 'python', 'git', 'npm') {
-	if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is not on PATH (see README)" }
+# Resolve the tools this script runs to absolute paths, and refuse one that resolves inside
+# the current directory: CreateProcess searches the cwd before PATH, so a python.exe or
+# npm.cmd planted there by an earlier sandboxed session would run on the host.
+function Resolve-HostTool([string]$name) {
+	$cmd = Get-Command $name -ErrorAction Stop
+	if ($cmd.Source -and (Split-Path $cmd.Source -Parent) -eq $PWD.Path) {
+		throw "$name resolves to $($cmd.Source) in the current directory; run install.ps1 from another directory (a sandboxed session could have planted it)"
+	}
+	return $cmd.Source
 }
+$python = Resolve-HostTool 'python'
+$npm = Resolve-HostTool 'npm.cmd'
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "git is not on PATH (see README)" }
 
 # MXC: the Node SDK package ships wxc-exec.exe; only that binary is used.
 New-Item -ItemType Directory -Force (Join-Path $data 'mxc') | Out-Null
 Push-Location (Join-Path $data 'mxc')
 try {
-	if (-not (Test-Path package.json)) { '{"private": true}' | Set-Content -Encoding ascii package.json }
-	& npm.cmd install --ignore-scripts --no-audit --no-fund "@microsoft/mxc-sdk@$MxcVersion" | Out-Host
+	# Pinned install: npm ci verifies every tarball against the integrity hashes in the
+	# shipped lockfile (config/mxc/). A -MxcVersion that differs from the pinned one falls
+	# back to a plain install, which is not integrity-pinned.
+	$pinned = (Get-Content "$repo\config\mxc\package.json" -Raw | ConvertFrom-Json).dependencies.'@microsoft/mxc-sdk'
+	if ($MxcVersion -eq $pinned) {
+		Copy-Item "$repo\config\mxc\package.json", "$repo\config\mxc\package-lock.json" .
+		& $npm ci --ignore-scripts --no-audit --no-fund | Out-Host
+	} else {
+		Write-Host "WARNING: MXC $MxcVersion is not the lockfile-pinned version ($pinned); installing without integrity pinning"
+		if (-not (Test-Path package.json)) { '{"private": true}' | Set-Content -Encoding ascii package.json }
+		& $npm install --ignore-scripts --no-audit --no-fund "@microsoft/mxc-sdk@$MxcVersion" | Out-Host
+	}
 	if ($LASTEXITCODE -ne 0) { throw 'npm install @microsoft/mxc-sdk failed' }
 	Write-Host "installed MXC $MxcVersion in $(Join-Path $data 'mxc')"
 } finally { Pop-Location }
@@ -56,6 +76,8 @@ Put "$repo\templates\sandbox-guidance.windows.md" (Join-Path $config 'amp\AGENTS
 Put "$repo\templates\sandbox-guidance.windows.md" (Join-Path $Target '.openhands\skills\agent-sandbox.md')
 
 # OpenAI Codex and Mistral Vibe: user AGENTS.md; enforcement via the launch shims below.
+# Vibe's pre_tool hook (hooks/vibe/hooks.toml) is a POSIX shell command, so on Windows only
+# the launch shim guards Vibe — the same limitation as OpenHands above (see README).
 Put "$repo\templates\sandbox-guidance.windows.md" (Join-Path $Target '.codex\AGENTS.md')
 Put "$repo\templates\sandbox-guidance.windows.md" (Join-Path $Target '.vibe\AGENTS.md')
 
@@ -86,6 +108,19 @@ if ($Target -eq $env:USERPROFILE) {
 		[Environment]::SetEnvironmentVariable('Path', $new, 'User')
 		Write-Host "updated your user PATH: $shims first, $bin present (open a new terminal)"
 	}
+	# User PATH is merged AFTER System PATH, so a machine-wide install of a guarded agent
+	# shadows its shim and the guard never runs; check the merged order and warn.
+	$sysPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+	foreach ($agent in 'aider', 'agy', 'codex', 'openhands', 'vibe') {
+		foreach ($dir in (($sysPath + ';' + $new) -split ';')) {
+			if ($dir -and (Test-Path (Join-Path $dir "$agent.cmd") -PathType Leaf)) {
+				if ($dir -ne $shims) {
+					Write-Host "WARNING: $agent.cmd resolves to $(Join-Path $dir "$agent.cmd") ahead of the shim directory; the launch guard will not run for it (System PATH precedes User PATH)"
+				}
+				break
+			}
+		}
+	}
 } else {
 	Write-Host "not touching PATH for -Target; it would need: $($wanted -join ';')"
 	$env:XDG_DATA_HOME = Join-Path $Target '.local\share'
@@ -93,4 +128,4 @@ if ($Target -eq $env:USERPROFILE) {
 }
 
 Write-Host ''
-& python "$repo\libexec\agent_sandbox_win.py" doctor
+& $python "$repo\libexec\agent_sandbox_win.py" doctor

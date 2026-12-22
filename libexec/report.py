@@ -309,7 +309,12 @@ def markdown(r: dict) -> str:
 def save(r: dict, access_log: Path | None) -> Path:
     REPORTS.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(REPORTS, 0o700)
-    stem = str(REPORTS / f"{time.strftime('%Y%m%d-%H%M%S')}-{r['agent']}")
+    base = str(REPORTS / f"{time.strftime('%Y%m%d-%H%M%S')}-{r['agent']}")
+    # Two sessions of the same agent within one second must not overwrite each other.
+    stem, n = base, 0
+    while os.path.lexists(stem + ".md"):
+        n += 1
+        stem = f"{base}-{n}"
 
     def write(path: Path, text: str) -> None:
         path.write_text(text, encoding="utf-8")

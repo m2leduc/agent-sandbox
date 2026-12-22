@@ -12,6 +12,7 @@ posix on this machine; normcase is the identity).
 import importlib.machinery
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -170,6 +171,68 @@ with tempfile.TemporaryDirectory(prefix="agent-sandbox-policy-test-") as tmp2:
     check("windows: filesystem_policy keeps the way down to the container profile open",
           os.path.normcase(str(local)) not in denied_set
           and os.path.normcase(str(local / "Packages")) not in denied_set)
+
+# --- host validation and conflict keys (both launchers)
+for label, mod in (("linux", linux), ("windows", windows)):
+    check(f"{label}: validate_hosts accepts plain names and wildcards",
+          mod.validate_hosts(["example.com", "*.example.org", "a.b-c.d"], "t") is None)
+    for bad in (["bad host"], ["https://example.com"], ["example.com:443"], [".example.com"],
+                ["*"], ["*."], [""], ["exa\nmple.com"], [42]):
+        check(f"{label}: validate_hosts refuses {bad[0]!r}",
+              dies(lambda: mod.validate_hosts(bad, "t")))
+    check(f"{label}: host_key folds case and trailing dots",
+          mod.host_key("Example.COM.") == mod.host_key("example.com"))
+
+# --- private_dirs: ".." must be a whole path component; the store must not overlap (linux)
+with tempfile.TemporaryDirectory(prefix="agent-sandbox-private-test-") as tmp3:
+    home = Path(tmp3)
+    orig_home, orig_store = linux.HOME, linux.PRIVATE_STORE
+    orig_env_home = os.environ.get("HOME")
+    linux.HOME = str(home)
+    linux.PRIVATE_STORE = home / ".cache" / "agent-sandbox" / "home"
+    os.environ["HOME"] = str(home)  # expanduser() reads the environment, not the module global
+    try:
+        check("private_dirs accepts a normal path",
+              linux.private_dirs(["~/cache"])[0][1] == str(home / "cache"))
+        check("private_dirs accepts a dot-dot prefixed name inside home",
+              linux.private_dirs(["~/..foo"])[0][1] == str(home / "..foo"))
+        check("private_dirs refuses a path escaping home",
+              dies(lambda: linux.private_dirs(["~/../escape"])))
+        check("private_dirs refuses a path overlapping the private store",
+              dies(lambda: linux.private_dirs(["~/.cache/agent-sandbox"])))
+        check("private_dirs refuses the private store itself",
+              dies(lambda: linux.private_dirs(["~/.cache/agent-sandbox/home"])))
+    finally:
+        linux.HOME, linux.PRIVATE_STORE = orig_home, orig_store
+        if orig_env_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = orig_env_home
+
+# --- gvisor_platform allowlist (linux)
+check("linux: gvisor_platform refuses an unknown platform",
+      dies(lambda: linux.gvisor_platform({"gvisor_platform": "bogus"})))
+check("linux: gvisor_platform accepts kvm",
+      linux.gvisor_platform({"gvisor_platform": "kvm"}) == "kvm")
+
+# --- windows helpers: forward_rules address filtering, command_line quoting
+import unittest.mock as mock
+
+notes = []
+rules, active = windows.forward_rules([{"target": "0.0.0.0:5432"}, {"target": "[::]:5432"}], "pinned", notes)
+check("windows: forward_rules skips unspecified addresses",
+      rules == [] and active == [] and sum("not a unicast" in n for n in notes) == 2)
+
+with mock.patch.object(windows.shutil, "which", return_value=r"C:\tools\agent.cmd"):
+    line = windows.command_line(["agent", "/c", "echo a&b", "100%"])
+check("windows: command_line quotes cmd metacharacters and doubles %",
+      line.startswith('cmd.exe /d /v:off /s /c ""') and '"echo a&b"' in line and '"100%%"' in line)
+with mock.patch.object(windows.shutil, "which", return_value=r"C:\tools\agent.exe"):
+    exe_line = windows.command_line(["agent", "a b"])
+check("windows: command_line leaves .exe targets to list2cmdline",
+      exe_line == subprocess.list2cmdline([r"C:\tools\agent.exe", "a b"]))
+check("windows: _crt_quote escapes embedded quotes and trailing backslashes",
+      windows._crt_quote('a"b') == '"a\\"b"' and windows._crt_quote("C:\\") == '"C:\\\\"')
 
 print("FAIL" if failures else "all ok", f"({failures} failures)" if failures else "")
 sys.exit(1 if failures else 0)

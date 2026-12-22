@@ -7,7 +7,7 @@ Containers (MXC) ProcessContainer whose only network route is an allowlist proxy
 
 Nothing is written to the terminal while the sandboxed program runs; a summary of the
 session (network activity, blocked hosts, project changes, suggestions) is printed when
-it exits and saved under %LOCALAPPDATA%\\agent-sandbox\\reports.
+it exits and saved under ~/.local/state/agent-sandbox/reports.
 """
 
 import fnmatch
@@ -219,6 +219,24 @@ def path_list(value, what: str) -> list[str]:
     return value
 
 
+def host_key(host: str) -> str:
+    """Comparison key for allow/deny conflict detection: DNS names are case-insensitive
+    and a trailing dot names the same host."""
+    return host.lower().rstrip(".")
+
+
+def validate_hosts(hosts: list[str], what: str) -> None:
+    """Host entries must be plain DNS names or '*.name' wildcards. They are written into
+    proxy ACL files and regexes, so anything that could inject a line or change the match
+    meaning — whitespace, control characters, schemes, ports, a bare leading dot — is
+    refused at load rather than silently misparsed."""
+    for h in hosts:
+        if (not isinstance(h, str) or not h or h != h.strip()
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in h)
+                or "/" in h or ":" in h or h.startswith(".") or h in ("*", "*.")):
+            die(f"invalid host {h!r} in {what} (expected 'name' or '*.name')")
+
+
 def agent_list(agent_grant: dict, key: str, agent: str) -> list[str]:
     """One array-of-strings key (pass_env/read_write/read_only) from the per-agent table."""
     value = agent_grant.get(key, [])
@@ -277,13 +295,30 @@ def filesystem_policy(read_write: list[str], read_only: list[str]) -> tuple[list
     return roots, denied
 
 
+def _is_junction(entry: os.DirEntry) -> bool:
+    """DirEntry.is_junction() exists only on Python 3.12+; on 3.11 fall back to the
+    reparse tag (IO_REPARSE_TAG_MOUNT_POINT), which is what is_junction() checks."""
+    is_junction = getattr(entry, "is_junction", None)
+    if is_junction is not None:
+        return is_junction()
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    # FILE_ATTRIBUTE_REPARSE_POINT = 0x400; st_file_attributes/st_reparse_tag exist on
+    # Windows since Python 3.5/3.8.
+    return bool(st.st_file_attributes & 0x400) and st.st_reparse_tag == 0xA0000003
+
+
 def deniable(entry: os.DirEntry) -> bool:
     """Links are skipped: MXC applies a deny to the link's target, so denying the legacy
     junction "C:\\Documents and Settings" would deny C:\\Users. An access through a link is
     checked against wherever the target is, which this policy already covers.
     MXC also refuses to create the container if a denied file is held open without sharing
-    (pagefile.sys, NTUSER.DAT, temp files in use); nothing else can read those either."""
-    if entry.is_symlink() or entry.is_junction():
+    (pagefile.sys, NTUSER.DAT, temp files in use), so those are skipped — but the policy is
+    fixed at launch: if such a file is unlocked mid-session it becomes readable through the
+    drive-root read-only grant (see the README's Windows gaps)."""
+    if entry.is_symlink() or _is_junction(entry):
         return False
     if entry.is_dir():
         return True
@@ -373,8 +408,11 @@ def forward_rules(raw: list, mode: str, notes: list[str]) -> tuple[list[dict], l
             continue
         cidrs = []
         for a in sorted(addresses):
-            if ipaddress.ip_address(a.split("%", 1)[0]).is_loopback:
+            ip = ipaddress.ip_address(a.split("%", 1)[0])
+            if ip.is_loopback:
                 notes.append(f"forward {target}: skipped {a} (host loopback is not reachable from MXC containers)")
+            elif ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+                notes.append(f"forward {target}: skipped {a} (not a unicast destination)")
             else:
                 cidrs.append({"cidr": f"{a}/{128 if ':' in a else 32}"})
         if cidrs:
@@ -383,14 +421,39 @@ def forward_rules(raw: list, mode: str, notes: list[str]) -> tuple[list[dict], l
     return rules, active
 
 
+def _crt_quote(arg: str) -> str:
+    """Quote one argument for the MS C runtime parser, always inside double quotes:
+    backslashes before a quote are doubled and the quote is backslash-escaped, and
+    trailing backslashes are doubled before the closing quote."""
+    out, backslashes = ['"'], 0
+    for c in arg:
+        if c == "\\":
+            backslashes += 1
+            continue
+        if c == '"':
+            out.append("\\" * (2 * backslashes + 1) + '"')
+        else:
+            out.append("\\" * backslashes + c)
+        backslashes = 0
+    out.append("\\" * (2 * backslashes) + '"')
+    return "".join(out)
+
+
 def command_line(cmd: list[str]) -> str:
     exe = shutil.which(cmd[0])
     if not exe:
         die(f"command not found: {cmd[0]}")
-    line = subprocess.list2cmdline([exe, *cmd[1:]])
     if exe.lower().endswith((".cmd", ".bat")):
-        return f'cmd.exe /d /s /c "{line}"'
-    return line
+        # cmd.exe re-parses the line with its own rules, which list2cmdline's CRT quoting
+        # does not satisfy: &, |, ^, <, >, (, ) split commands and %VAR% expands even
+        # inside quotes. Quote every argument (those metacharacters are literal inside
+        # double quotes), double % so percent expansion leaves one literal %, and disable
+        # delayed expansion (/v:off) so !VAR! stays literal. The doubled outer quotes
+        # survive /s stripping the first and last quote. Embedded double quotes remain
+        # best-effort: cmd has no reliable escaping for them.
+        line = " ".join(_crt_quote(a.replace("%", "%%")) for a in [exe, *cmd[1:]])
+        return f'cmd.exe /d /v:off /s /c ""{line}""'
+    return subprocess.list2cmdline([exe, *cmd[1:]])
 
 
 def start_failure(log: Path) -> list[str]:
@@ -450,7 +513,9 @@ def run(argv: list[str]) -> int:
         if not isinstance(value, list) or any(not isinstance(h, str) for h in value):
             die(f"{what} must be an array of host strings")
     deny = list(dict.fromkeys(network.get("deny", []) + grant_net.get("deny", [])))
-    conflict = sorted(set(hosts) & set(deny))
+    validate_hosts(hosts, "[network] allow")
+    validate_hosts(deny, "[network] deny")
+    conflict = sorted({h for h in hosts if any(host_key(h) == host_key(d) for d in deny)})
     if conflict:
         die(f"host(s) {', '.join(conflict)} appear in both allow and deny; remove them from one list "
             "(deny is meant for exceptions to wildcards, and it wins)")
@@ -683,8 +748,12 @@ def doctor() -> int:
         return 1
     # Absolute path: a bare "powershell" resolves against the current directory first.
     powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-    version = subprocess.run([powershell, "-NoProfile", "-Command", f"(Get-Item '{wxc}').VersionInfo.ProductVersion"],
-                             capture_output=True, text=True).stdout.strip()
+    # The path travels through the environment, not string interpolation: a ' in the path
+    # would otherwise break out of the single-quoted PowerShell literal.
+    env = dict(os.environ, AGENT_SANDBOX_WXC=str(wxc))
+    version = subprocess.run([powershell, "-NoProfile", "-Command",
+                              "(Get-Item $env:AGENT_SANDBOX_WXC).VersionInfo.ProductVersion"],
+                             capture_output=True, text=True, env=env).stdout.strip()
     row("mxc (wxc-exec)", True, f"{version}  {wxc}")
     p = probe(wxc)
     facts = p.get("probes", {})

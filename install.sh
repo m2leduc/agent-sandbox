@@ -54,10 +54,16 @@ for agent in aider agy codex openhands vibe; do
 	put "$repo/hooks/shims/require-sandbox" "$shims/$agent" 755
 done
 line="export PATH=\"$shims:\$PATH\"  # agent-sandbox launch guards"
-if ! grep -qF "$line" "$HOME/.bashrc" 2>/dev/null; then
-	printf '\n%s\n' "$line" >>"$HOME/.bashrc"
-	echo "added launch-guard PATH entry to ~/.bashrc (open a new shell)"
-fi
+for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
+	# Non-interactive shells read no rc file, so the launch guard cannot cover them (see
+	# README); login and interactive shells of the common shells are covered here.
+	if [ "$rc" = "$HOME/.bashrc" ] || [ -f "$rc" ]; then
+		if ! grep -qF "$line" "$rc" 2>/dev/null; then
+			printf '\n%s\n' "$line" >>"$rc"
+			echo "added launch-guard PATH entry to $rc (open a new shell)"
+		fi
+	fi
+done
 
 echo
 "$repo/bin/agent-sandbox" doctor

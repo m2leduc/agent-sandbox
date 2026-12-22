@@ -2,7 +2,7 @@
 // Blocks every tool call unless this Amp process was started with `agent-sandbox amp`.
 // Do not import it into your personal plugins: those also load in orbs, where it would block everything.
 import type { PluginAPI } from '@ampcode/plugin'
-import { closeSync, openSync, readFileSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync } from 'node:fs'
 
 export const description = 'Blocks all tool calls unless Amp runs inside agent-sandbox.'
 
@@ -29,7 +29,9 @@ function insideSandbox(): boolean {
 		closeSync(openSync(tokenFile, 'r+'))
 		return false
 	} catch {
-		return true
+		// The file read successfully above, so a failed write-open means read-only (inside)
+		// — unless it was deleted in between, which must not count as inside.
+		return existsSync(tokenFile)
 	}
 }
 

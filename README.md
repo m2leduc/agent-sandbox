@@ -80,7 +80,9 @@ Denied: nested namespaces and mounts (`unshare`, `setns`, `clone` with `CLONE_NE
 `userfaultfd`, `perf_event_open`, keyrings), process inspection (`ptrace`,
 `process_vm_*`), host administration (modules, kexec, reboot, swap), the
 `TIOCSTI`/`TIOCLINUX` terminal injection ioctls, and every socket family except
-`AF_UNIX`, `AF_INET`, `AF_INET6` and `AF_NETLINK`. That last rule blocks `AF_VSOCK`, the
+`AF_UNIX`, `AF_INET`, `AF_INET6` and `AF_NETLINK` (and `socketpair()` only for `AF_UNIX`);
+families above the known range are denied too, so a future kernel's new address family is
+denied by default. `personality()` is denied outright. The family rule blocks `AF_VSOCK`, the
 channel WSL2 uses to reach Windows, which network namespaces don't isolate. `strace` and
 `gdb` don't work inside.
 
@@ -89,7 +91,8 @@ a Unix socket, and then loads a second filter (in both backends) that denies
 `socket(AF_UNIX)` to the agent and everything it starts. A host socket that happens to be
 in a mounted path is otherwise reachable: `connect()` on a Unix socket ignores read-only
 mounts, and gVisor's `--host-uds=open`, needed for the proxy socket, forwards to the host.
-`socketpair()` is still allowed. Its sockets are anonymous and can't reach anything, and
+`socketpair()` is still allowed (AF_UNIX only). Its sockets are anonymous and can't reach
+anything, and
 Node, Bun and Python use it for child-process pipes. Tools that listen on or connect to a
 named Unix socket inside the sandbox, such as a local PostgreSQL socket, a Docker client,
 or Python's `multiprocessing.Manager`, fail with `EPERM`; use TCP on a loopback port instead.
@@ -194,6 +197,10 @@ Outside the sandbox the file can't exist, because creating `/run/...` needs root
 | Aider, Codex | Launch shim refuses to start outside the sandbox | `~/.local/share/agent-sandbox/shims/{aider,codex}` (first on `PATH`) |
 | OpenHands, Vibe | The same launch shim, as a backstop (see gaps) | `~/.local/share/agent-sandbox/shims/{openhands,vibe}` |
 
+`install.sh` puts the shim directory on PATH in `~/.bashrc`, `~/.profile` and `~/.zshrc`
+(where they exist). Non-interactive shells read no rc file, so the launch shim cannot cover
+them — use the in-agent hooks (Amp, OpenHands, Vibe) where available.
+
 Amp loads `~/.config/amp/plugins/` and `~/.config/amp/AGENTS.md` only on the machine where
 they live. Orbs don't see them. Do **not** import the guard into your *personal* plugins:
 those load everywhere, including orbs, where it would block every tool call.
@@ -236,7 +243,9 @@ Per-agent settings are keyed by the **basename of the command as you invoke it**
 shim must be named `agy` too. Hosts, ports, env patterns and path lists **compose as a
 union** — global list + per-agent table + per-project grant, deduplicated; TOML tables do
 not override or inherit from each other (the deny list is the exception mechanism: it
-wins). Environment pass-through is default-deny against the host environment with shell
+wins). Ports are global across the allowlist: a port added for one host or project is open
+on every allowlisted name. Environment pass-through is default-deny against the host
+environment with shell
 wildcards: only matched variables pass, plus the launcher's own session variables
 (`HOME`, `PATH`, `*_PROXY`, `AGENT_SANDBOX_*`). A `[agent."<basename>"]` table accepts
 three keys:
@@ -496,6 +505,10 @@ when host-kernel isolation matters more than speed.
   hard links across mount points even when they bind the same filesystem (`linkat` returns
   EXDEV; every grant is its own mount — verified on kernel 6.6), so read-only pins nested
   inside read-write roots cannot be bypassed with hard links created during a session.
+- An empty allowlist starts no proxy at all (both platforms): nothing could pass it, so
+  Squid, its TLS material and the in-sandbox relay are skipped and the report says the
+  network was not logged. Blocked-attempt logging therefore needs at least one allowlisted
+  host.
 - **Single-user machine assumption.** The loopback proxies are unauthenticated: on Linux,
   Squid's loopback port requires no client certificate from the bridge, and on Windows the
   AllowlistProxy has no authentication and no connection limit. Any other local process —
@@ -616,6 +629,8 @@ python tests\smoke-windows.py                         # verifies every boundary 
 `install.ps1` installs MXC's `wxc-exec.exe` (from the `@microsoft/mxc-sdk` npm package) into
 `~\.local\share\agent-sandbox\mxc`, copies the config, guard, guidance and launch shims to
 the same places as on Linux, and puts the shims first and `~\.local\bin` on your user PATH.
+The npm install is pinned by a lockfile with integrity hashes (`config/mxc/`); a
+`-MxcVersion` override installs without that pinning.
 
 **The Amp guard applies to every Amp process on the machine that runs outside the sandbox,
 including Amp runners that execute remote threads on this PC.** Start those through
@@ -659,13 +674,18 @@ window size and resize events.
 - No seccomp equivalent: the container limits objects (files, network, UI), not system calls.
 - On builds without `enumeratePaths`, the names (not contents) of files beside the way down
   to a granted path are listable, and entries created there during a session are readable.
-  Files held open without sharing (`NTUSER.DAT`, `pagefile.sys`) can't be denied, but nothing
-  else can read them either.
+  Files held open without sharing (`NTUSER.DAT`, `pagefile.sys`) can't be denied: they are
+  skipped at launch, and if one is unlocked mid-session it becomes readable through the
+  drive-root read-only grant (the policy is fixed at launch).
 - Inside, the system DNS resolver answers any name once the container has network access,
   so DNS can carry data out. Linux has no DNS inside.
 - Writes to the rest of `%USERPROFILE%` fail instead of landing in a scratch home.
 - OpenHands' `PreToolUse` hook is a POSIX shell command, so on Windows only the launch shim
-  guards OpenHands.
+  guards OpenHands. Mistral Vibe's `pre_tool` hook is a POSIX shell command too, so on
+  Windows only the launch shim guards Vibe; `install.ps1` does not install `hooks.toml`.
+- The launch shims live on the **User** PATH, which Windows merges after the System PATH: a
+  machine-wide install of a guarded agent shadows its shim and the guard never runs.
+  `install.ps1` warns when it detects this.
 - After a Ctrl-C in a cooked-mode program (a shell, not a TUI), `cmd.exe` asks "Terminate
   batch job (Y/N)?" when the session ends. Either answer is fine.
 - Microsoft Store Python redirects writes under `AppData`, so all agent-sandbox state lives

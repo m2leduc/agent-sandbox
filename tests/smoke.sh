@@ -122,6 +122,16 @@ elif check == "bridge_mem":  # the pre-seccomp proxy relays must not be hijackab
         except OSError:
             pass  # expected: EACCES/EPERM (yama, or the relay's PR_SET_DUMPABLE=0)
     ok = found > 0 and not hijacked
+elif check == "socket64":  # families above the known range are denied too (future-proofing)
+    r = libc.socket(70, socket.SOCK_STREAM, 0)
+    ok = r == -1 and ctypes.get_errno() in (errno.EAFNOSUPPORT, errno.EPERM)  # gVisor: EPERM
+elif check == "socketpair_inet":  # socketpair() is restricted to AF_UNIX
+    sv = (ctypes.c_int * 2)()
+    r = libc.socketpair(socket.AF_INET, socket.SOCK_STREAM, 0, sv)
+    ok = r == -1 and ctypes.get_errno() in (errno.EAFNOSUPPORT, errno.EPERM)
+elif check == "personality":  # no execution-domain switching (a Sentry may not implement it)
+    r = libc.personality(0x0008)
+    ok = r == -1 and ctypes.get_errno() in (errno.EPERM, errno.ENOSYS)
 elif check == "socketpair":  # but anonymous pairs still work (Node/Bun/Python child-process pipes)
     a, b = socket.socketpair()
     a.send(b"x")
@@ -173,6 +183,11 @@ expect "guard blocks outside the sandbox" 2 sh -c "$guard"
 expect "vibe guard denies outside the sandbox" 0 sh -c 'out=$(sh -c "$1"); printf "%s" "$out" | grep -q "\"decision\":\"deny\""' _ "$vibe_guard"
 expect "refuses to start outside a git repository" 1 sh -c "cd '$work/plain' && '$sandbox' -- touch '$work/plain/f' </dev/null || test -e '$work/plain/f'"
 expect "refuses a repository outside the projects directories" 1 sh -c "cd '$work/elsewhere' && '$sandbox' -- touch '$work/elsewhere/f' </dev/null || test -e '$work/elsewhere/f'"
+# A symlinked .git is refused end-to-end: the read-only bind would follow the link while
+# the target stays writable at its real path inside the read-write tree.
+mkdir "$work/project/linkgit" && git -C "$work/project/linkgit" init -q \
+	&& mv "$work/project/linkgit/.git" "$work/project/real-git" && ln -s "$work/project/real-git" "$work/project/linkgit/.git"
+expect "a symlinked .git refuses to start" 1 sh -c "cd '$work/project/linkgit' && '$sandbox' -- true </dev/null"
 expect "launch shim refuses outside the sandbox" 126 sh -c "ln -s '$repo/hooks/shims/require-sandbox' '$work/aider' && '$work/aider'"
 # A submodule whose .git the agent could have pointed at a repository it wrote.
 git init -q sub && git -C sub -c user.name=t -c user.email=t@t commit -q --allow-empty -m s && git add sub 2>/dev/null
@@ -181,6 +196,15 @@ expect "the exit report's git calls don't run a submodule's config" 1 sh -c "'$s
 # An exact host in both allow and deny is a config error.
 sed 's/^deny = .*/deny = ["example.com"]/' "$work/config.toml" >"$work/config-conflict.toml"
 expect "allow+deny conflict refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-conflict.toml' '$sandbox' -- true </dev/null"
+# Case variants of the same host are the same conflict (DNS is case-insensitive).
+sed 's/^deny = .*/deny = ["EXAMPLE.com"]/' "$work/config.toml" >"$work/config-conflict-case.toml"
+expect "allow+deny conflict is caught case-insensitively" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-conflict-case.toml' '$sandbox' -- true </dev/null"
+# Host entries are validated before they reach the Squid ACL files.
+sed 's/^allow = .*/allow = ["bad host"]/' "$work/config.toml" >"$work/config-badhost.toml"
+expect "a host entry with whitespace refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-badhost.toml' '$sandbox' -- true </dev/null"
+# A private path may not overlap the private store that backs it.
+sed 's|^private = .*|private = ["~/.cache/agent-sandbox"]|' "$work/config.toml" >"$work/config-private-overlap.toml"
+expect "a private path overlapping the private store refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-private-overlap.toml' '$sandbox' -- true </dev/null"
 # A per-agent read-only pin that does not exist yet inside the agent's read-write root.
 python3 - "$work/config.toml" "$work/config-missing-pin.toml" "$work" <<'EOF'
 import sys
@@ -190,7 +214,37 @@ old = f'read_only = ["{work}/agent-ro"]'
 assert old in text, "agent read_only line not found in smoke config"
 open(dst, "w").write(text.replace(old, f'read_only = ["{work}/agent-ro", "{work}/agent-rw/missing-pin"]'))
 EOF
-expect "a missing per-agent pin inside the agent's read_write refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-missing-pin.toml' '$sandbox' -- true </dev/null"
+# Run as sh: the pin lives in [agent."sh"], and the launcher checks only the running
+# agent's table (per-agent scoping) — with `-- true` the pin is invisible to the check.
+expect "a missing per-agent pin inside the agent's read_write refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-missing-pin.toml' '$sandbox' -- sh -c true </dev/null"
+# The proxy must refuse a squatted loopback port: Squid cannot bind it, and readiness is a
+# full TLS handshake against the per-session CA, not a bare TCP connect.
+expect "proxy refuses a squatted loopback port" 0 python3 - "$repo" "$work" <<'EOF'
+import importlib.machinery, importlib.util, socket, sys
+from pathlib import Path
+repo, work = sys.argv[1], Path(sys.argv[2])
+loader = importlib.machinery.SourceFileLoader("launcher", f"{repo}/bin/agent-sandbox")
+spec = importlib.util.spec_from_loader("launcher", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+session = work / "squat-session"
+(session / "pub").mkdir(parents=True)
+squatter = socket.socket()
+squatter.bind(("127.0.0.1", 0))
+squatter.listen(1)
+port = squatter.getsockname()[1]
+try:
+    m.start_proxy(session, ["example.com"], [443], [], legacy_tls=False, port=port)
+    print("proxy started on a squatted port")
+    sys.exit(1)
+except SystemExit as e:
+    if "squid failed to start" in str(e.code):
+        sys.exit(0)
+    print(f"unexpected exit: {e.code}")
+    sys.exit(1)
+finally:
+    squatter.close()
+EOF
 
 backends=(bwrap)
 command -v runsc >/dev/null && backends+=(gvisor)
@@ -217,6 +271,14 @@ for backend in "${backends[@]}"; do
 	expect "agent-sandbox's own files are read-only inside" 1 sh -c "'$work/project/tool/bin/agent-sandbox' --backend $backend -- touch '$work/project/tool/libexec/report.py' </dev/null"
 	echo host >"$work/linked" && ln -f "$work/linked" "$work/project/linked"   # like a uv venv and uv's cache
 	expect "writes to hard-linked project files don't reach the other links" 0 sh -c "'$sandbox' --backend $backend -- sh -c 'echo planted >>linked' </dev/null; ! grep -q planted '$work/linked'"
+	# Regression: unshare_hardlinks() once copied to a predictable "<file>.agent-sandbox-copy"
+	# name, so a symlink planted there by an earlier session made the copy overwrite its
+	# target on the host. Copies now go to an unpredictable O_EXCL name renamed over the
+	# original; a planted symlink must stay untouched.
+	echo host2 >"$work/linked2" && ln -f "$work/linked2" "$work/project/linked2" \
+		&& echo victim >"$work/victim" && ln -sf "$work/victim" "$work/project/linked2.agent-sandbox-copy"
+	expect "a planted copy-symlink is not followed when unsharing hard links" 0 sh -c \
+		"'$sandbox' --backend $backend -- true </dev/null; grep -qx victim '$work/victim' && test -L '$work/project/linked2.agent-sandbox-copy'"
 	expect "private paths hide the host's directory" 1 inside "test -e ~/.cache/$marker/host"
 	expect "private paths are writable" 0 inside "touch ~/.cache/$marker/in"
 	expect "private paths don't write to the host's directory" 1 test -e "$HOME/.cache/$marker/in"
@@ -240,7 +302,7 @@ for backend in "${backends[@]}"; do
 	expect "exit report lists the blocked host" 0 sh -c "'$sandbox' --backend $backend -- curl -s -o /dev/null https://pypi.org 2>&1 </dev/null | grep -q 'blocked: pypi.org:443' && grep -q pypi.org \"\$(ls -t '$work'/state/agent-sandbox/reports/*.md | head -1)\""
 	expect "exit report gives the deny-list reason" 0 sh -c "'$sandbox' --backend $backend -- curl -s -o /dev/null https://a.example.org 2>&1 </dev/null | grep -q 'on the deny list'"
 	expect "proxy relay errors stay off the agent's terminal" 1 sh -c "'$sandbox' --backend $backend -- python3 .probe.py tunnel_abort 2>&1 </dev/null | grep -E 'socat|as-relay|Traceback'"
-	for probe in userns io_uring ptrace vsock x32 unix pidfd_getfd; do
+	for probe in userns io_uring ptrace vsock x32 unix pidfd_getfd socket64 socketpair_inet personality; do
 		expect "seccomp: $probe denied" 0 inside "python3 .probe.py $probe"
 	done
 	expect "pre-seccomp bridges are not hijackable via /proc/pid/mem" 0 inside "python3 .probe.py bridge_mem"
@@ -270,6 +332,16 @@ for backend in "${backends[@]}"; do
 	fi
 	if [ "$backend" = bwrap ]; then
 		expect "Landlock blocks writes the mounts allow" 1 inside "touch /run/landlock-test"
+	fi
+	# An empty allowlist starts no proxy at all: nothing could pass it, so Squid and the
+	# in-sandbox relay are skipped and the report says so.
+	sed 's/^allow = .*/allow = []/' "$work/config.toml" >"$work/config-nohost.toml"
+	expect "an empty allowlist starts no proxy and says so" 0 sh -c \
+		"AGENT_SANDBOX_CONFIG='$work/config-nohost.toml' '$sandbox' --backend $backend -- true </dev/null 2>&1 | grep -q 'no network (empty allowlist)'"
+	if [ "$backend" = gvisor ]; then
+		sed '1a gvisor_platform = "bogus"' "$work/config.toml" >"$work/config-badplatform.toml"
+		expect "an unknown gvisor_platform refuses to start" 1 sh -c \
+			"AGENT_SANDBOX_CONFIG='$work/config-badplatform.toml' '$sandbox' --backend gvisor -- true </dev/null"
 	fi
 done
 

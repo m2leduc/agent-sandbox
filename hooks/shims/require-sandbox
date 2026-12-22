@@ -8,7 +8,9 @@ shims=$(cd "$(dirname "$0")" && pwd)
 
 if [ -n "$AGENT_SANDBOX_SESSION" ] &&
 	[ "$(cat /run/agent-sandbox/session/token 2>/dev/null)" = "$AGENT_SANDBOX_SESSION" ]; then
-	PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$shims" | paste -sd: -)
+	# Strip both spellings: a manually added "$shims/" (trailing slash) would otherwise
+	# stay first on PATH inside the sandbox and re-enter this shim in a loop.
+	PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF -e "$shims" -e "$shims/" | paste -sd: -)
 	export PATH
 	exec "$name" "$@"
 fi

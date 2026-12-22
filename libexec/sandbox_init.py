@@ -4,6 +4,7 @@
 1. Applies a Landlock ruleset when AGENT_SANDBOX_LANDLOCK=1 (bwrap backend; gVisor's
    kernel does not implement Landlock).
 2. Starts a TCP->Unix relay 127.0.0.1:3128 -> /run/agent-sandbox/session/proxy.sock
+   (skipped when the launcher exports AGENT_SANDBOX_NO_PROXY=1: empty allowlist)
    (pure Python, PR_SET_DUMPABLE=0, never execs) so HTTP(S)_PROXY-aware tools reach the
    host's Squid allowlist proxy. The sandbox has no other network route.
 3. Loads a second seccomp filter that only the agent and its descendants get: no Unix
@@ -238,7 +239,10 @@ def run_as_pid1(argv: list[str]) -> None:
     while True:
         pid, status = os.wait()
         if pid == child:
-            sys.exit(os.waitstatus_to_exitcode(status) % 256)
+            code = os.waitstatus_to_exitcode(status)
+            # Shell convention: killed by signal N exits 128+N. waitstatus_to_exitcode
+            # returns -N, and "% 256" would map it to 256-N instead.
+            sys.exit(128 - code if code < 0 else code)
 
 
 def main() -> None:
@@ -274,7 +278,8 @@ def main() -> None:
 
     if not shutil.which(argv[0]):
         sys.exit(f"agent-sandbox: command not found inside the sandbox: {argv[0]} (is its directory listed in read_only?)")
-    start_bridge(PROXY_PORT, PROXY_SOCKET, "proxy")
+    if os.environ.pop("AGENT_SANDBOX_NO_PROXY", "") != "1":
+        start_bridge(PROXY_PORT, PROXY_SOCKET, "proxy")
     for port, sock in forwards:
         start_bridge(int(port), sock, f"forward :{port}")
     try:

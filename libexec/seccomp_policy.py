@@ -35,6 +35,10 @@ DENY = [
     "swapon", "swapoff", "acct", "quotactl", "quotactl_fd", "syslog", "vhangup",
     "iopl", "ioperm", "modify_ldt", "uselib", "lookup_dcookie",
     "name_to_handle_at", "open_by_handle_at",
+    # personality() switches the execution domain (PER_LINUX32 & friends); nothing an
+    # unprivileged coding agent runs needs it. The read operation is denied with it:
+    # libseccomp cannot express "deny unless arg == X" for both spellings of -1.
+    "personality",
 ]
 
 # clone3 passes flags in memory that seccomp cannot inspect; ENOSYS makes glibc fall back to
@@ -54,6 +58,13 @@ CONDITIONAL += [("ioctl", EPERM, [(1, U32, request)]) for request in (0x5412, 0x
 ALLOWED_FAMILIES = {1, 2, 10, 16}
 DENIED_FAMILIES = [f for f in range(0, 64) if f not in ALLOWED_FAMILIES]
 CONDITIONAL += [("socket", EAFNOSUPPORT, [(0, U32, family)]) for family in DENIED_FAMILIES]
+# socketpair() is restricted to AF_UNIX, the only family Linux supports for it (Node, Bun
+# and Python use it for child-process pipes).
+CONDITIONAL += [("socketpair", EAFNOSUPPORT, [(0, U32, family)]) for family in range(0, 64) if family != 1]
+# Rules with a comparator other than MASKED_EQ: (syscall, errno, arg_index, op, value).
+# Families above the known range are denied too, so an address family added by a future
+# kernel is denied by default instead of falling through to the ALLOW default action.
+CONDITIONAL_CMP = [("socket", EAFNOSUPPORT, 0, "GT", 63), ("socketpair", EAFNOSUPPORT, 0, "GT", 63)]
 
 # Second filter, loaded by sandbox_init for the agent only, after it has started the proxy
 # bridge (which needs a Unix socket): no socket(AF_UNIX), so no named or abstract Unix socket
@@ -78,6 +89,11 @@ def compile_bpf(path: str, agent: bool = False) -> None:
         _add(f, seccomp.ERRNO(ENOSYS), name)
     for name, err, conditions in AGENT_CONDITIONAL if agent else CONDITIONAL:
         _add(f, seccomp.ERRNO(err), name, *(seccomp.Arg(i, seccomp.MASKED_EQ, mask, value) for i, mask, value in conditions))
+    if not agent:  # the agent filter stacks on the main one, which already carries these
+        ops = {"GT": seccomp.GT, "NE": seccomp.NE, "EQ": seccomp.EQ,
+               "GE": seccomp.GE, "LE": seccomp.LE, "LT": seccomp.LT}
+        for name, err, index, op, value in CONDITIONAL_CMP:
+            _add(f, seccomp.ERRNO(err), name, seccomp.Arg(index, ops[op], value))
     with open(path, "wb") as out:
         f.export_bpf(out)
 
@@ -140,5 +156,10 @@ def oci_profile(arch: str) -> dict:
         rules.append({
             "names": [name], "action": "SCMP_ACT_ERRNO", "errnoRet": err,
             "args": [{"index": i, "value": mask, "valueTwo": value, "op": "SCMP_CMP_MASKED_EQ"} for i, mask, value in conditions],
+        })
+    for name, err, index, op, value in CONDITIONAL_CMP:
+        rules.append({
+            "names": [name], "action": "SCMP_ACT_ERRNO", "errnoRet": err,
+            "args": [{"index": index, "value": value, "op": f"SCMP_CMP_{op}"}],
         })
     return {"defaultAction": "SCMP_ACT_ALLOW", "architectures": [{"x86_64": "SCMP_ARCH_X86_64", "aarch64": "SCMP_ARCH_AARCH64"}[arch]], "syscalls": rules}

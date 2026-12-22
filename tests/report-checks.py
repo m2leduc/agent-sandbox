@@ -146,5 +146,22 @@ with tempfile.TemporaryDirectory(prefix="agent-sandbox-report-test-") as tmp:
     check("sweep keeps a dead launcher's dir inside the grace period", fresh.exists())
     check("sweep keeps a dir without a launcher.pid", nofile.exists())
 
+# --- save() gives same-second sessions distinct files (filename collision regression)
+with tempfile.TemporaryDirectory(prefix="agent-sandbox-save-test-") as tmp4:
+    report.REPORTS = Path(tmp4) / "reports"
+    r3 = {"agent": "collide", "command": ["true"], "backend": "bwrap", "platform": None,
+          "project": tmp4, "started": "t", "duration_s": 0, "exit_code": 0,
+          "isolation": {"landlock": "x"}, "allowlist": [], "ports": [443], "network": None,
+          "deny": [], "project_changes": None, "notes": [], "suggestions": []}
+    real_strftime = report.time.strftime
+    report.time.strftime = lambda *a: "20260101-000000"  # freeze the clock: same second
+    try:
+        p1 = report.save(r3, None)
+        p2 = report.save(r3, None)
+    finally:
+        report.time.strftime = real_strftime
+    check("save gives same-second sessions distinct report files",
+          p1 != p2 and p1.exists() and p2.exists())
+
 print("FAIL" if failures else "all ok", f"({failures} failures)" if failures else "")
 sys.exit(1 if failures else 0)

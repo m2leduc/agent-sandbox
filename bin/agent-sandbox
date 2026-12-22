@@ -119,11 +119,14 @@ def configured_devices(config: dict, read_only: list[str]) -> list[str]:
 def private_dirs(paths: list[str]) -> list[tuple[str, str]]:
     """(store, path) pairs: a persistent, sandbox-only directory mounted over each $HOME path."""
     pairs = []
+    store_root = os.path.normpath(str(PRIVATE_STORE))
     for p in paths:
         p = os.path.normpath(os.path.expanduser(p))
         rel = os.path.relpath(p, HOME)
-        if rel == "." or rel.startswith(".."):
+        if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
             die(f"private path {p} must be inside {HOME}")
+        if os.path.commonpath([p, store_root]) in (p, store_root):
+            die(f"private path {p} overlaps the private store {store_root}; list a different directory")
         store = PRIVATE_STORE / rel
         store.mkdir(mode=0o700, parents=True, exist_ok=True)
         pairs.append((str(store), p))
@@ -211,6 +214,24 @@ def host_list(value, what: str) -> list[str]:
     if not isinstance(value, list) or any(not isinstance(h, str) for h in value):
         die(f"{what} must be an array of strings")
     return value
+
+
+def host_key(host: str) -> str:
+    """Comparison key for allow/deny conflict detection: DNS names are case-insensitive
+    and a trailing dot names the same host."""
+    return host.lower().rstrip(".")
+
+
+def validate_hosts(hosts: list[str], what: str) -> None:
+    """Host entries must be plain DNS names or '*.name' wildcards. They are written into
+    Squid ACL files and dstdom_regex patterns, so anything that could inject a line or
+    change the match meaning — whitespace, control characters, schemes, ports, a bare
+    leading dot — is refused at load rather than silently misparsed."""
+    for h in hosts:
+        if (not isinstance(h, str) or not h or h != h.strip()
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in h)
+                or "/" in h or ":" in h or h.startswith(".") or h in ("*", "*.")):
+            die(f"invalid host {h!r} in {what} (expected 'name' or '*.name')")
 
 
 def path_list(value, what: str) -> list[str]:
@@ -445,14 +466,15 @@ http_access deny all
 
 
 def start_proxy(session: Path, hosts: list[str], ports: list[int], deny: list[str],
-                legacy_tls: bool) -> list[subprocess.Popen]:
+                legacy_tls: bool, port: int | None = None) -> list[subprocess.Popen]:
     """Squid (CONNECT allowlist) on a private loopback port, spoken TLS with a per-session
     certificate, exposed to the sandbox only via a Unix socket that socat forwards to it."""
     squid = system_tool("squid")
     session_tls_material(session)
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    if port is None:  # tests may pin the port to squat it (tests/smoke.sh)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
     conf = session / "squid.conf"
     conf.write_text(squid_config(session, port, hosts, ports, deny, legacy_tls))
     log = open(session / "proxy.err", "w")
@@ -471,6 +493,7 @@ def start_proxy(session: Path, hosts: list[str], ports: list[int], deny: list[st
             time.sleep(0.05)
     else:
         procs[0].kill()
+        procs[0].wait()  # reap before poll(): kill() alone leaves a window where poll() returns None
     if procs[0].poll() is not None:
         die(f"squid failed to start:\n{(session / 'proxy.err').read_text()}{_tail(session / 'cache.log')}")
     sock = session / "pub" / "proxy.sock"
@@ -479,6 +502,7 @@ def start_proxy(session: Path, hosts: list[str], ports: list[int], deny: list[st
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True))
     for _ in range(100):
         if sock.exists():
+            log.close()  # the children hold their own dup of the fd; the parent must not leak it
             return procs
         time.sleep(0.05)
     die("socat failed to create the proxy socket")
@@ -503,6 +527,7 @@ def start_forwards(session: Path, forwards: list[tuple[int, str, str]]) -> tuple
         else:
             die(f"socat failed to create forward socket for :{listen}")
         inside.append((listen, f"{INSIDE_SESSION}/fwd-{i}.sock"))
+    log.close()  # the children hold their own dup of the fd; the parent must not leak it
     return procs, inside
 
 
@@ -555,7 +580,9 @@ def gvisor_command(cmd, cwd, project, read_write, read_only, session: Path, env:
 
     def bind(src: str, dst: str, mode: str) -> dict:
         # runsc creates missing mount points itself; only the bundle's rootfs must be writable.
-        return {"destination": dst, "type": "bind", "source": src, "options": ["rbind", mode]}
+        # nodev/nosuid match bwrap's ordinary binds (which are nodev): device nodes and setuid
+        # binaries on host directories must not take effect inside the sandbox.
+        return {"destination": dst, "type": "bind", "source": src, "options": ["rbind", mode, "nodev", "nosuid"]}
 
     mounts = [
         {"destination": "/proc", "type": "proc", "source": "proc"},
@@ -601,6 +628,8 @@ def gvisor_platform(config: dict) -> str:
     """systrap (gVisor's default) needs a seccomp user-notify listener per sandboxed process,
     which WSL2 cannot provide because its init already holds one. ptrace works there."""
     platform = config.get("gvisor_platform", "auto")
+    if platform not in ("auto", "systrap", "ptrace", "kvm"):
+        die(f"unknown gvisor_platform {platform!r} (expected auto, systrap, ptrace or kvm) in {USER_CONFIG}")
     if platform == "auto":
         return "systrap" if seccomp_policy.user_notify_available() else "ptrace"
     if platform == "systrap" and not seccomp_policy.user_notify_available():
@@ -722,6 +751,7 @@ def run(argv: list[str]) -> int:
             die(f"unknown option {opt}\n{__doc__}")
     if inside_sandbox():
         die("already inside a sandbox session")
+    os.umask(0o077)  # session files (TLS keys, logs, BPF filters) are user-only from creation
 
     config = load_config()
     backend = backend or config.get("backend", "bwrap")
@@ -729,9 +759,10 @@ def run(argv: list[str]) -> int:
         die(f"unknown backend {backend!r}")
     if config.get("devices", []) and backend != "bwrap":
         die('devices are supported only with backend = "bwrap"')
-    for tool in ("bwrap" if backend == "bwrap" else "runsc", "socat", "squid", "openssl"):
+    for tool in ("bwrap" if backend == "bwrap" else "runsc", "socat"):
         if not system_tool(tool):
             die(f"{tool} is not installed in {SYSTEM_PATH} (see README); PATH is not searched")
+    # squid and openssl are only needed for a non-empty allowlist (checked at start_proxy).
 
     cmd = argv or [os.environ.get("SHELL", "/bin/bash")]
     agent = os.path.basename(cmd[0])
@@ -749,7 +780,9 @@ def run(argv: list[str]) -> int:
     ports = list(dict.fromkeys(network.get("ports", [443]) + grant_net.get("ports", [])))
     deny = list(dict.fromkeys(host_list(network.get("deny", []), "[network] deny")
                              + host_list(grant_net.get("deny", []), "project network deny")))
-    conflict = sorted(set(hosts) & set(deny))
+    validate_hosts(hosts, "[network] allow")
+    validate_hosts(deny, "[network] deny")
+    conflict = sorted({h for h in hosts if any(host_key(h) == host_key(d) for d in deny)})
     if conflict:
         die(f"host(s) {', '.join(conflict)} appear in both allow and deny; remove them from one list "
             "(deny is meant for exceptions to wildcards, and it wins)")
@@ -851,7 +884,7 @@ def run(argv: list[str]) -> int:
         env["AGENT_SANDBOX_VERBOSE"] = "1"
     git_start = report.git_snapshot(project)
     started = time.time()
-    pass_fds, host_procs, status_r, code, platform = (), [], None, None, None
+    pass_fds, host_procs, status_r, code, platform, access_log = (), [], None, None, None, None
     child = None
     landlock_enabled = backend == "bwrap" and bool(config.get("landlock", True))
     # SIGTERM/SIGHUP (terminal closed, session killed) must run the cleanup in finally: the
@@ -860,10 +893,22 @@ def run(argv: list[str]) -> int:
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _terminated)
     try:
-        major = squid_major(system_tool("squid"))
-        host_procs = start_proxy(session, hosts, ports, deny, legacy_tls=major < 6)
+        if hosts:
+            for tool in ("squid", "openssl"):
+                if not system_tool(tool):
+                    die(f"{tool} is not installed in {SYSTEM_PATH} (see README); PATH is not searched")
+            major = squid_major(system_tool("squid"))
+            proxy_procs = start_proxy(session, hosts, ports, deny, legacy_tls=major < 6)
+            access_log = session / "access.log"
+        else:
+            # No allowlist, no proxy: nothing could pass it anyway. sandbox_init skips the
+            # in-sandbox relay (AGENT_SANDBOX_NO_PROXY) and the report notes the mode.
+            proxy_procs = []
+            access_log = None
+            notes.append("no network (empty allowlist)")
+            env["AGENT_SANDBOX_NO_PROXY"] = "1"
         fwd_procs, sandbox_forwards = start_forwards(session, forwards)
-        host_procs += fwd_procs
+        host_procs = proxy_procs + fwd_procs
         if sandbox_forwards:
             env["AGENT_SANDBOX_FORWARDS"] = json.dumps(sandbox_forwards)
         try:
@@ -898,9 +943,9 @@ def run(argv: list[str]) -> int:
         child = subprocess.Popen(command, env=env, pass_fds=pass_fds)
         for fd in pass_fds:
             os.close(fd)
-        # host_procs[:2] are Squid and its socat bridge; later entries are forward bridges,
-        # which the watchdog deliberately does not watch (losing one only removes a grant).
-        code, killed = wait_for_child(child, host_procs[:2], notes)
+        # proxy_procs are Squid and its socat bridge; forward bridges are deliberately not
+        # watched (losing one only removes a grant).
+        code, killed = wait_for_child(child, proxy_procs, notes)
         if not killed and backend == "gvisor" and code == 128 and report_runsc_failure(session, verbose):
             code = None  # gVisor never started the agent: nothing to report
             return 128
@@ -967,8 +1012,8 @@ def run(argv: list[str]) -> int:
                     agent=agent, command=cmd, backend=backend, platform=platform, project=project, started=started,
                     exit_code=128 - code if code < 0 else code, allow=hosts, ports=ports, deny=deny,
                     isolation=isolation,
-                    config_path=USER_CONFIG, access_log=session / "access.log", git_start=git_start, notes=notes)
-                path = report.save(r, session / "access.log")
+                    config_path=USER_CONFIG, access_log=access_log, git_start=git_start, notes=notes)
+                path = report.save(r, access_log)
                 print("\n".join(report.summary(r, path)), file=sys.stderr)
             except Exception as e:  # a reporting bug must not hide the agent's exit code
                 print(f"agent-sandbox: could not write the session report: {e!r}", file=sys.stderr)
