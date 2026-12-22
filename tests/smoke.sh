@@ -202,6 +202,9 @@ expect "allow+deny conflict is caught case-insensitively" 1 sh -c "AGENT_SANDBOX
 # Host entries are validated before they reach the Squid ACL files.
 sed 's/^allow = .*/allow = ["bad host"]/' "$work/config.toml" >"$work/config-badhost.toml"
 expect "a host entry with whitespace refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-badhost.toml' '$sandbox' -- true </dev/null"
+# A trailing dot names the same host but would match different Squid ACL layers; refuse it.
+sed 's/^allow = .*/allow = ["example.com."]/' "$work/config.toml" >"$work/config-badhost-dot.toml"
+expect "a host entry with a trailing dot refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-badhost-dot.toml' '$sandbox' -- true </dev/null"
 # A private path may not overlap the private store that backs it.
 sed 's|^private = .*|private = ["~/.cache/agent-sandbox"]|' "$work/config.toml" >"$work/config-private-overlap.toml"
 expect "a private path overlapping the private store refuses to start" 1 sh -c "AGENT_SANDBOX_CONFIG='$work/config-private-overlap.toml' '$sandbox' -- true </dev/null"

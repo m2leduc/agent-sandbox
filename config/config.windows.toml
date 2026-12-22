@@ -75,6 +75,7 @@ aider = [
   "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
   "api.deepseek.com", "pypi.org",
 ]
+agy = ["antigravity-unleash.goog", "*.googleapis.com", "*.googleusercontent.com", "*.gstatic.com"]
 openhands = [
   "api.anthropic.com", "api.openai.com", "openrouter.ai", "generativelanguage.googleapis.com",
   "llm-proxy.app.all-hands.dev", "app.all-hands.dev",
@@ -113,6 +114,10 @@ read_only = ["~/.aider.conf.yml"]
 # Aider talks to arbitrary providers, so it receives the API-key wildcards; every other
 # agent gets only its own variables.
 pass_env = ["AIDER_*", "LLM_*", "LITELLM_*", "*_API_KEY", "*_API_BASE"]
+
+[agent."agy"]
+read_write = ["~/.gemini"]
+pass_env = ["AGY_*", "GOOGLE_*"]
 
 [agent."openhands"]
 read_write = ["~/.openhands"]

@@ -65,6 +65,13 @@ with tempfile.TemporaryDirectory(prefix="agent-sandbox-config-test-") as tmp:
         check(f"{label}: creatable_pins flags only the missing pin inside the rw root",
               got == [(str(rw / "missing.txt"), str(rw))])
         check(f"{label}: creatable_pins ignores missing pins outside rw roots", got == [(str(rw / "missing.txt"), str(rw))])
+        # A dangling symlink at the pinned path: the link itself sits in the writable root
+        # and can be replaced, even though its (missing) target points outside it.
+        if not os.path.lexists(rw / "dangling"):
+            os.symlink(str(outside / "gone"), rw / "dangling")
+        got = mod.creatable_pins([str(rw / "dangling")], [str(rw)])
+        check(f"{label}: creatable_pins flags a dangling symlink inside the rw root",
+              got == [(str(rw / "dangling"), str(rw))])
 
         # --- git_metadata_dirs
         repo = tmp / label / "repo"
@@ -80,6 +87,18 @@ with tempfile.TemporaryDirectory(prefix="agent-sandbox-config-test-") as tmp:
         (worktree / ".git").write_text("gitdir: /elsewhere\n")
         check(f"{label}: git_metadata_dirs accepts a .git file (worktree)",
               mod.git_metadata_dirs([str(worktree)]) == [str(worktree / ".git")])
+        # A .git file's gitdir: target inside the root is pinned too; one outside the roots
+        # is not (it is not mounted at all, and pinning it would widen what is readable).
+        wt2 = tmp / label / "wt2"
+        (wt2 / "realgit").mkdir(parents=True)
+        (wt2 / ".git").write_text("gitdir: ./realgit\n")
+        check(f"{label}: git_metadata_dirs pins a gitdir: target inside the root",
+              mod.git_metadata_dirs([str(wt2)]) == [str(wt2 / ".git"), os.path.realpath(wt2 / "realgit")])
+        wt3 = tmp / label / "wt3"
+        wt3.mkdir()
+        (wt3 / ".git").write_text(f"gitdir: {outside}\n")
+        check(f"{label}: git_metadata_dirs does not pin a gitdir: target outside the roots",
+              mod.git_metadata_dirs([str(wt3)]) == [str(wt3 / ".git")])
         linked = tmp / label / "linked"
         (linked / "realgit").mkdir(parents=True)
         os.symlink(linked / "realgit", linked / ".git")
@@ -177,7 +196,7 @@ for label, mod in (("linux", linux), ("windows", windows)):
     check(f"{label}: validate_hosts accepts plain names and wildcards",
           mod.validate_hosts(["example.com", "*.example.org", "a.b-c.d"], "t") is None)
     for bad in (["bad host"], ["https://example.com"], ["example.com:443"], [".example.com"],
-                ["*"], ["*."], [""], ["exa\nmple.com"], [42]):
+                ["*"], ["*."], [""], ["exa\nmple.com"], [42], ["example.com."], ["*.example.org."]):
         check(f"{label}: validate_hosts refuses {bad[0]!r}",
               dies(lambda: mod.validate_hosts(bad, "t")))
     check(f"{label}: host_key folds case and trailing dots",
@@ -223,14 +242,18 @@ rules, active = windows.forward_rules([{"target": "0.0.0.0:5432"}, {"target": "[
 check("windows: forward_rules skips unspecified addresses",
       rules == [] and active == [] and sum("not a unicast" in n for n in notes) == 2)
 
-with mock.patch.object(windows.shutil, "which", return_value=r"C:\tools\agent.cmd"):
-    line = windows.command_line(["agent", "/c", "echo a&b", "100%"])
-check("windows: command_line quotes cmd metacharacters and doubles %",
-      line.startswith('cmd.exe /d /v:off /s /c ""') and '"echo a&b"' in line and '"100%%"' in line)
-with mock.patch.object(windows.shutil, "which", return_value=r"C:\tools\agent.exe"):
-    exe_line = windows.command_line(["agent", "a b"])
-check("windows: command_line leaves .exe targets to list2cmdline",
-      exe_line == subprocess.list2cmdline([r"C:\tools\agent.exe", "a b"]))
+with tempfile.TemporaryDirectory(prefix="agent-sandbox-cmdline-test-") as cmdtmp:
+    with mock.patch.object(windows.shutil, "which", return_value=r"C:\tools\agent.cmd"):
+        line = windows.command_line(["agent", "/c", "echo a&b", "100%"], cmdtmp)
+    check("windows: command_line wraps the CRT-quoted line in a single outer pair",
+          line == 'cmd.exe /d /v:off /s /c ""C:\\tools\\agent.cmd" "/c" "echo a&b" "100%""')
+    with mock.patch.object(windows.shutil, "which", return_value=r"C:\tools\agent.exe"):
+        exe_line = windows.command_line(["agent", "a b"], cmdtmp)
+    check("windows: command_line leaves .exe targets to list2cmdline",
+          exe_line == subprocess.list2cmdline([r"C:\tools\agent.exe", "a b"]))
+    with mock.patch.object(windows.shutil, "which", return_value=os.path.join(cmdtmp, "agent.cmd")):
+        check("windows: command_line refuses a binary resolved from the cwd",
+              dies(lambda: windows.command_line(["agent"], cmdtmp)))
 check("windows: _crt_quote escapes embedded quotes and trailing backslashes",
       windows._crt_quote('a"b') == '"a\\"b"' and windows._crt_quote("C:\\") == '"C:\\\\"')
 

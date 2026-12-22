@@ -13,6 +13,7 @@ escaping, squid_config() (no dead ssl_bump directives), and sweep_stale_sessions
 import importlib.machinery
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,13 @@ with tempfile.TemporaryDirectory(prefix="agent-sandbox-report-test-") as tmp:
     check("markdown escapes pipes in table cells", "a\\|b" in md)
     check("markdown escapes backticks in code spans", "- `a|b'c.example.com:443`" in md)
 
+    # --- the project path and command lines are escaped too (code span / fence break-out)
+    r3 = dict(r, project=str(tmp) + "`evil", command=["x", "\n```\n"])
+    md3 = report.markdown(r3)
+    check("markdown escapes backticks in the project path", f"- Project: `{str(tmp)}'evil`" in md3)
+    check("markdown command lines cannot close the code fence",
+          sum(1 for l in md3.splitlines() if l.strip() == "```") == 2)
+
     # --- _hashes matches git's tree ids for files and symlinks
     proj = tmp / "proj"
     proj.mkdir()
@@ -116,6 +124,20 @@ with tempfile.TemporaryDirectory(prefix="agent-sandbox-report-test-") as tmp:
           got["link.txt"] == tree["link.txt"])
     check("_hashes handles a filename containing a newline", got["weird\nname.txt"] == tree["weird\nname.txt"])
     check("_hashes returns None for a missing path", got["missing.txt"] is None)
+
+    # --- special files are never opened (a FIFO would block forever) and get a type tag
+    os.mkfifo(proj / "pipe")
+
+    def _alarm(*_):
+        raise TimeoutError("hashing a FIFO blocked")
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(10)
+    try:
+        got2 = report._hashes(str(proj), ["pipe", "real.txt"])
+    finally:
+        signal.alarm(0)
+    check("_hashes tags a FIFO without opening it", got2["pipe"].startswith("special:"))
+    check("_hashes still hashes regular files beside a FIFO", got2["real.txt"] == tree["real.txt"])
 
     # --- squid_config carries no dead ssl_bump directives or SNI log field
     conf = linux.squid_config(tmp, 3128, ["example.com"], [443], [], legacy_tls=False)

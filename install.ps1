@@ -113,9 +113,18 @@ if ($Target -eq $env:USERPROFILE) {
 	$sysPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 	foreach ($agent in 'aider', 'agy', 'codex', 'openhands', 'vibe') {
 		foreach ($dir in (($sysPath + ';' + $new) -split ';')) {
-			if ($dir -and (Test-Path (Join-Path $dir "$agent.cmd") -PathType Leaf)) {
+			# where.exe tries every PATHEXT extension per directory, so check them all:
+			# a machine-wide aider.exe shadows the aider.cmd shim just the same.
+			$hit = $null
+			if ($dir) {
+				foreach ($ext in 'com', 'exe', 'bat', 'cmd') {
+					$candidate = Join-Path $dir "$agent.$ext"
+					if (Test-Path $candidate -PathType Leaf) { $hit = $candidate; break }
+				}
+			}
+			if ($hit) {
 				if ($dir -ne $shims) {
-					Write-Host "WARNING: $agent.cmd resolves to $(Join-Path $dir "$agent.cmd") ahead of the shim directory; the launch guard will not run for it (System PATH precedes User PATH)"
+					Write-Host "WARNING: $agent resolves to $hit ahead of the shim directory; the launch guard will not run for it (System PATH precedes User PATH)"
 				}
 				break
 			}

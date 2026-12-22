@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import os
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -79,9 +80,21 @@ def _dirty(project: str) -> list[str]:
 def _blob_id(path: Path) -> str:
     """Git blob id of a worktree path, computed locally as sha1("blob <len>\\0" + content).
     Symlinks hash their target text, matching what git stores in the tree — git hash-object
-    follows the link and hashes the target's content, which never matches the tree entry."""
-    data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()
-    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    follows the link and hashes the target's content, which never matches the tree entry.
+    Regular files are streamed in chunks, never read whole. Special files (FIFOs, sockets,
+    devices) are never opened — a FIFO would block forever — and get a type tag instead, so
+    a tracked file replaced by one reports as modified rather than deleted."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        data = os.fsencode(os.readlink(path))
+        return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    if not stat.S_ISREG(st.st_mode):
+        return f"special:{stat.S_IFMT(st.st_mode):o}"
+    digest = hashlib.sha1(b"blob " + str(st.st_size).encode() + b"\0")
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _hashes(project: str, paths: list[str]) -> dict[str, str | None]:
@@ -272,8 +285,10 @@ def markdown(r: dict) -> str:
     t = lambda ts: time.strftime("%H:%M:%S", time.localtime(ts))  # noqa: E731
     lines = [
         f"# agent-sandbox session: {r['agent']} ({r['started']})", "",
-        "- Command:", "", "  ```", *("  " + line for line in shlex.join(r["command"]).splitlines()), "  ```", "",
-        f"- Project: `{r['project']}`",
+        "- Command:", "", "  ```",
+        *("  " + _md_code(_clean(line)) for line in shlex.join(r["command"]).splitlines()),
+        "  ```", "",
+        f"- Project: `{_md_code(_clean(r['project']))}`",
         f"- Exit code {r['exit_code']} after {_duration(r['duration_s'])}",
         f"- Backend: {r['backend']}" + (f" (gVisor platform {r['platform']})" if r["platform"] else ""),
         *(f"- {name.capitalize()}: {value}" for name, value in iso.items()),

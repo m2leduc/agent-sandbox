@@ -35,9 +35,14 @@ atexit.register(lambda: (shutil.rmtree(work, onexc=lambda f, p, e: (os.chmod(p, 
                          host_marker.unlink(missing_ok=True)))
 subprocess.run(["git", "init", "-q", str(project)], check=True)
 (work / "real").mkdir()
+# fakeagent has no [agent] table, so agent-rw (granted only to [agent."node"]) must be
+# denied to it. MXC denials block data access but still answer existence/metadata queries
+# (names beside the way down are listable — see the README's Windows gaps), so probe a
+# write, not `if exist`: the redirection fails on a denied directory.
 (work / "real" / "fakeagent.cmd").write_text(
     "@echo off\r\necho REAL-AGENT-RAN\r\n"
-    f"if not exist \"{work / 'agent-rw'}\" echo NO-AGENT-DIRS\r\n")  # fakeagent has no [agent] table
+    f"echo probe>\"{work / 'agent-rw'}\\fakeagent-probe.txt\" 2>nul "
+    "&& echo AGENT-DIRS-LEAKED || echo NO-AGENT-DIRS\r\n")
 (work / "shims").mkdir()
 (work / "state-rw" / "plugins").mkdir(parents=True)  # like ~/.config/amp with its plugins pinned
 (work / "state-rw" / "plugins" / "guard.ts").write_text("guard")
@@ -157,7 +162,8 @@ expect("per-agent read_only is readable", 0, node(can(str(work / "agent-ro" / "d
 expect("per-agent read_only is not writable", 1, node(can(str(work / "agent-ro" / "w.txt"), "write")))
 expect("per-agent pass_env passes through", 0, node("process.exit(process.env.SMOKE_AGENT_VAR === 'granted-by-agent' ? 0 : 1)"))
 expect("a command without an agent table gets no agent directories",
-       lambda r: "NO-AGENT-DIRS" in r.stdout, sandbox("fakeagent"))
+       lambda r: "NO-AGENT-DIRS" in r.stdout and "AGENT-DIRS-LEAKED" not in r.stdout,
+       sandbox("fakeagent"))
 expect("a read-only path inside a read-write one stays read-only", 1, node(can(str(work / "state-rw" / "plugins" / "guard.ts"), "write")))
 expect("... and can't be renamed away", 1, node(
     f"try{{require('fs').renameSync({json.dumps(str(work / 'state-rw' / 'plugins'))},{json.dumps(str(work / 'state-rw' / 'moved'))});process.exit(0)}}"

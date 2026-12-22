@@ -106,37 +106,82 @@ def probe(wxc: Path, config_file: Path | None = None) -> dict:
         return {"error": (result.stdout + result.stderr).strip() or "wxc-exec --probe produced no output"}
 
 
+def _is_junction_path(path: str) -> bool:
+    """Path-based junction check for entries given as strings (git_metadata_dirs): the
+    reparse tag IO_REPARSE_TAG_MOUNT_POINT, which os.path.islink() does not report."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    # FILE_ATTRIBUTE_REPARSE_POINT = 0x400; the attributes exist on Windows since 3.5/3.8.
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400) and getattr(st, "st_reparse_tag", 0) == 0xA0000003
+
+
+def _gitdir_target(entry: str) -> str | None:
+    """Where a .git FILE points (worktrees, submodules): the parsed gitdir: path, resolved
+    against the .git file's directory. None for a real .git directory or an unparseable file."""
+    if not os.path.isfile(entry) or os.path.islink(entry):
+        return None
+    try:
+        with open(entry, "r", errors="replace") as f:
+            line = f.readline(4096)
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    target = line[len("gitdir:"):].strip()
+    if not target:
+        return None
+    if not os.path.isabs(target):
+        target = os.path.join(os.path.dirname(entry), target)
+    return os.path.normpath(target)
+
+
 def git_metadata_dirs(roots: list[str]) -> list[str]:
-    """Pinned .git entries for read-write roots. A symlinked .git is refused: the read-only
-    grant follows the link, but the target stays writable at its real path inside the
-    read-write tree, so pinning the link would not pin the metadata."""
+    """Pinned .git entries for read-write roots. A symlinked or junctioned .git is refused:
+    the read-only grant follows the link, but the target stays writable at its real path
+    inside the read-write tree, so pinning the link would not pin the metadata. A .git FILE
+    (worktree, submodule) is only a pointer: its gitdir: target is pinned too when it
+    resolves inside one of the read-write roots — outside them it is not mounted at all,
+    and pinning it would only widen what the sandbox can read."""
     out = []
     for p in roots:
         entry = os.path.join(p, ".git")
-        if os.path.islink(entry):
-            die(f"{entry} is a symlink; a symlinked .git leaves its target writable inside the sandbox "
+        if os.path.islink(entry) or _is_junction_path(entry):
+            die(f"{entry} is a link; a linked .git leaves its target writable inside the sandbox "
                 "(the read-only grant follows the link, but the target stays reachable at its real path). "
                 "Replace it with a real .git directory or file.")
-        if os.path.lexists(entry):
-            out.append(entry)
+        if not os.path.lexists(entry):
+            continue
+        out.append(entry)
+        target = _gitdir_target(entry)
+        if target and os.path.lexists(target):
+            resolved = os.path.realpath(target)
+            if within(resolved, [os.path.realpath(r) for r in roots]):
+                out.append(resolved)
     return out
 
 
 def creatable_pins(configured_ro: list[str], rw_roots: list[str]) -> list[tuple[str, str]]:
     """(path, rw_root) pairs: configured read-only paths that do not exist yet but sit inside
     a read-write root. existing() skips missing pins, so the agent could create them inside
-    and the host tool would load them later (hooks, MCP servers, guard plugins)."""
+    and the host tool would load them later (hooks, MCP servers, guard plugins). The check
+    uses the lexical path with os.path.exists (which follows symlinks, like existing()): a
+    dangling symlink at the pinned path is flagged too — the link itself sits in the
+    writable root and can be replaced — while the resolved path is also tested, so a pin
+    reaching the root through a symlinked parent is still caught."""
     out = []
     roots = [os.path.normcase(os.path.realpath(r)) for r in rw_roots]
     for raw in configured_ro:
         if not isinstance(raw, str):
             continue
-        p = os.path.normcase(os.path.realpath(expand(raw)))
-        if os.path.lexists(p):
+        lexical = os.path.normcase(os.path.abspath(expand(raw)))
+        if os.path.exists(lexical):
             continue
+        resolved = os.path.normcase(os.path.realpath(lexical))
         for r in roots:
-            if p == r or p.startswith(r.rstrip(os.sep) + os.sep):
-                out.append((p, r))
+            if any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for p in (lexical, resolved)):
+                out.append((lexical, r))
                 break
     return out
 
@@ -228,13 +273,14 @@ def host_key(host: str) -> str:
 def validate_hosts(hosts: list[str], what: str) -> None:
     """Host entries must be plain DNS names or '*.name' wildcards. They are written into
     proxy ACL files and regexes, so anything that could inject a line or change the match
-    meaning — whitespace, control characters, schemes, ports, a bare leading dot — is
-    refused at load rather than silently misparsed."""
+    meaning — whitespace, control characters, schemes, ports, a bare leading dot, a trailing
+    dot (the same host would match different ACL layers) — is refused at load rather than
+    silently misparsed."""
     for h in hosts:
         if (not isinstance(h, str) or not h or h != h.strip()
                 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in h)
-                or "/" in h or ":" in h or h.startswith(".") or h in ("*", "*.")):
-            die(f"invalid host {h!r} in {what} (expected 'name' or '*.name')")
+                or "/" in h or ":" in h or h.startswith(".") or h.endswith(".") or h in ("*", "*.")):
+            die(f"invalid host {h!r} in {what} (expected 'name' or '*.name', without a trailing dot)")
 
 
 def agent_list(agent_grant: dict, key: str, agent: str) -> list[str]:
@@ -439,20 +485,29 @@ def _crt_quote(arg: str) -> str:
     return "".join(out)
 
 
-def command_line(cmd: list[str]) -> str:
+def command_line(cmd: list[str], cwd: str) -> str:
     exe = shutil.which(cmd[0])
     if not exe:
         die(f"command not found: {cmd[0]}")
+    # shutil.which searches the current directory before PATH on Windows: a binary planted
+    # in the project by an earlier sandboxed session would run inside the container with
+    # this agent's environment and network allowlist. Refuse one resolved from the cwd.
+    if os.path.normcase(os.path.realpath(os.path.dirname(exe) or os.curdir)) == os.path.normcase(os.path.realpath(cwd)):
+        die(f"refusing to run {exe}: it resolves inside the current directory, which the project "
+            "lets a sandboxed session write (the current directory is searched before PATH)")
     if exe.lower().endswith((".cmd", ".bat")):
         # cmd.exe re-parses the line with its own rules, which list2cmdline's CRT quoting
-        # does not satisfy: &, |, ^, <, >, (, ) split commands and %VAR% expands even
-        # inside quotes. Quote every argument (those metacharacters are literal inside
-        # double quotes), double % so percent expansion leaves one literal %, and disable
-        # delayed expansion (/v:off) so !VAR! stays literal. The doubled outer quotes
-        # survive /s stripping the first and last quote. Embedded double quotes remain
-        # best-effort: cmd has no reliable escaping for them.
-        line = " ".join(_crt_quote(a.replace("%", "%%")) for a in [exe, *cmd[1:]])
-        return f'cmd.exe /d /v:off /s /c ""{line}""'
+        # does not satisfy: &, |, ^, <, >, (, ) split commands even inside CRT quotes.
+        # Quote every argument (those metacharacters are literal inside cmd's double
+        # quotes) and disable delayed expansion (/v:off) so !VAR! stays literal. The single
+        # outer pair is what /s strips (the first and last quote), leaving the CRT-quoted
+        # line intact; a doubled pair would survive as ""..."" and invert cmd's quote
+        # state, putting arguments back outside quotes. % cannot be escaped on a /c line:
+        # %VAR% expands even inside quotes (cmd.exe has no command-line escaping for it),
+        # so arguments containing % reach the agent expanded — see the README's Windows
+        # gaps. Embedded double quotes remain best-effort: cmd has no reliable escaping.
+        line = " ".join(_crt_quote(a) for a in [exe, *cmd[1:]])
+        return f'cmd.exe /d /v:off /s /c "{line}"'
     return subprocess.list2cmdline([exe, *cmd[1:]])
 
 
@@ -533,7 +588,7 @@ def run(argv: list[str]) -> int:
         notes.append("forwards: " + ", ".join(active_forwards))
 
     cwd = os.path.realpath(os.getcwd())
-    commandline = command_line(cmd)
+    commandline = command_line(cmd, cwd)
     # The token is the only session file visible inside. The private files (policy with the
     # environment, logs) of this and of later sessions live under sessions/, which exists
     # before the policy is built and is therefore denied, like reports/.
@@ -577,7 +632,7 @@ def run(argv: list[str]) -> int:
     # git for the report), agent-sandbox itself, and its config. A read-only path inside a
     # read-write one wins (see config.windows.toml and the smoke test). A symlinked .git is
     # refused (see git_metadata_dirs).
-    git_ro = [os.path.join(project, ".git")] + git_metadata_dirs(grant_rw + config_rw)
+    git_ro = git_metadata_dirs([project] + grant_rw + config_rw + agent_rw)
     read_only = (existing(path_list(config.get("read_only", []), "read_only")) + grant_ro + agent_ro + git_ro
                  + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub), str(ROOT)]
                  + existing([str(USER_CONFIG)]))
@@ -585,7 +640,8 @@ def run(argv: list[str]) -> int:
     # root: existing() would skip the pin and the agent could create the file inside.
     missing = creatable_pins(list(path_list(config.get("read_only", []), "read_only"))
                              + list(path_list(grant.get("read_only", []), "project read_only"))
-                             + agent_list(agent_grant, "read_only", agent), read_write)
+                             + agent_list(agent_grant, "read_only", agent)
+                             + [str(USER_CONFIG)], read_write)
     if missing:
         die("configured read-only path(s) do not exist yet but are inside a read-write directory, so the "
             "agent could create them inside the sandbox (missing pins are skipped):\n"

@@ -167,17 +167,36 @@ def _relay(client: socket.socket, server: socket.socket) -> None:
     server.close()
 
 
+MAX_RELAY_CHILDREN = 64  # concurrent connection relays; excess connections are dropped
+
+
 def _serve(port: int, sock: str) -> None:
     """Accept TCP connections and relay each to the Unix socket, one forked child per
-    connection (children inherit PR_SET_DUMPABLE=0 through fork)."""
-    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # auto-reap connection children
+    connection (children inherit PR_SET_DUMPABLE=0 through fork), capped at
+    MAX_RELAY_CHILDREN concurrent relays so a connection loop from inside the sandbox cannot
+    fork-bomb the host's memory (PIDs are namespaced, memory is not). Exited children are
+    reaped with waitpid on each accept — SIGCHLD stays at its default so waitpid works — and
+    connections beyond the cap are dropped, not queued."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", port))
     listener.listen(64)
+    children: set[int] = set()
     while True:
         client, _ = listener.accept()
-        if os.fork() == 0:
+        while True:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if pid == 0:
+                break
+            children.discard(pid)
+        if len(children) >= MAX_RELAY_CHILDREN:
+            client.close()  # at the cap: drop rather than fork without bound
+            continue
+        pid = os.fork()
+        if pid == 0:
             try:
                 listener.close()
                 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -186,6 +205,7 @@ def _serve(port: int, sock: str) -> None:
             except OSError:
                 pass
             os._exit(0)
+        children.add(pid)
         client.close()
 
 
@@ -215,6 +235,8 @@ def start_bridge(port: int, sock: str, label: str = "proxy") -> None:
             devnull = os.open(os.devnull, os.O_RDWR)
             for fd in (0, 1, 2):
                 os.dup2(devnull, fd)
+            if devnull > 2:
+                os.close(devnull)  # don't leak the extra fd into every forked relay
             _serve(port, sock)
             os._exit(0)
         os._exit(0)

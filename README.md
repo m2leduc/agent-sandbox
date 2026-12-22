@@ -674,6 +674,8 @@ window size and resize events.
 - No seccomp equivalent: the container limits objects (files, network, UI), not system calls.
 - On builds without `enumeratePaths`, the names (not contents) of files beside the way down
   to a granted path are listable, and entries created there during a session are readable.
+  Denied paths still answer existence/metadata queries (`if exist` succeeds on them); only
+  data access is blocked, so a probe must attempt a read or write, not an existence check.
   Files held open without sharing (`NTUSER.DAT`, `pagefile.sys`) can't be denied: they are
   skipped at launch, and if one is unlocked mid-session it becomes readable through the
   drive-root read-only grant (the policy is fixed at launch).
@@ -686,6 +688,9 @@ window size and resize events.
 - The launch shims live on the **User** PATH, which Windows merges after the System PATH: a
   machine-wide install of a guarded agent shadows its shim and the guard never runs.
   `install.ps1` warns when it detects this.
+- Arguments reach `.cmd` agents through `cmd.exe /c`, which expands `%VAR%` even inside
+  double quotes (cmd.exe has no command-line escaping for `%`): avoid `%` in arguments to
+  shim-based agents.
 - After a Ctrl-C in a cooked-mode program (a shell, not a TUI), `cmd.exe` asks "Terminate
   batch job (Y/N)?" when the session ends. Either answer is fine.
 - Microsoft Store Python redirects writes under `AppData`, so all agent-sandbox state lives

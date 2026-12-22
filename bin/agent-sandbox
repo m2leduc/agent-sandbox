@@ -77,7 +77,7 @@ def existing(paths: list[str]) -> list[str]:
     return [p for p in (os.path.expanduser(p) for p in paths) if os.path.exists(p)]
 
 
-def configured_devices(config: dict, read_only: list[str]) -> list[str]:
+def configured_devices(config: dict, read_only: list[str], rw_roots: list[str]) -> list[str]:
     """Exact device nodes only; device access must not override another path policy."""
     devices = config.get("devices", [])
     if not isinstance(devices, list) or any(not isinstance(p, str) for p in devices):
@@ -87,6 +87,8 @@ def configured_devices(config: dict, read_only: list[str]) -> list[str]:
     _, system_ro = system_dirs()
     policies = [(key, p) for key in ("private", "read_only", "read_write") for p in config.get(key, [])]
     policies += [("read_only", p) for p in system_ro + read_only + [INSIDE_DIR]]
+    # The project root and the per-project/per-agent read-write grants are policies too.
+    policies += [("read_write", p) for p in rw_roots]
     # Per-agent tables grant paths too; a device must not overlap those either.
     agents = config.get("agent", {})
     if isinstance(agents, dict):
@@ -133,10 +135,39 @@ def private_dirs(paths: list[str]) -> list[tuple[str, str]]:
     return pairs
 
 
+def within(path: str, roots: list[str]) -> bool:
+    """True when path is one of roots or inside one, component-wise — so a root of "/"
+    works (a plain startswith(root + "/") would compare against "//" and never match)."""
+    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+def _gitdir_target(entry: str) -> str | None:
+    """Where a .git FILE points (worktrees, submodules): the parsed gitdir: path, resolved
+    against the .git file's directory. None for a real .git directory or an unparseable file."""
+    if not os.path.isfile(entry) or os.path.islink(entry):
+        return None
+    try:
+        with open(entry, "r", errors="replace") as f:
+            line = f.readline(4096)
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    target = line[len("gitdir:"):].strip()
+    if not target:
+        return None
+    if not os.path.isabs(target):
+        target = os.path.join(os.path.dirname(entry), target)
+    return os.path.normpath(target)
+
+
 def git_metadata_dirs(roots: list[str]) -> list[str]:
     """Pinned .git entries for read-write roots. A symlinked .git is refused: the read-only
     bind follows the link, but the target stays writable at its real path inside the
-    read-write tree, so pinning the link would not pin the metadata."""
+    read-write tree, so pinning the link would not pin the metadata. A .git FILE (worktree,
+    submodule) is only a pointer: its gitdir: target is pinned too when it resolves inside
+    one of the read-write roots — outside them it is not mounted at all, and pinning it
+    would only widen what the sandbox can read."""
     out = []
     for p in roots:
         entry = os.path.join(p, ".git")
@@ -144,8 +175,14 @@ def git_metadata_dirs(roots: list[str]) -> list[str]:
             die(f"{entry} is a symlink; a symlinked .git leaves its target writable inside the sandbox "
                 "(the read-only bind follows the link, but the target stays reachable at its real path). "
                 "Replace it with a real .git directory or file.")
-        if os.path.lexists(entry):
-            out.append(entry)
+        if not os.path.lexists(entry):
+            continue
+        out.append(entry)
+        target = _gitdir_target(entry)
+        if target and os.path.lexists(target):
+            resolved = os.path.realpath(target)
+            if within(resolved, [os.path.realpath(r) for r in roots]):
+                out.append(resolved)
     return out
 
 
@@ -153,18 +190,23 @@ def creatable_pins(configured_ro: list[str], rw_roots: list[str]) -> list[tuple[
     """(path, rw_root) pairs: configured read-only paths that do not exist yet but sit inside
     a directory that is read-write inside the sandbox. existing() skips missing pins, so the
     agent could create these inside the sandbox and the host tool would load them later
-    (hooks, MCP servers, guard plugins)."""
+    (hooks, MCP servers, guard plugins). The check uses the lexical path with os.path.exists
+    (which follows symlinks, like existing()): a dangling symlink at the pinned path is
+    flagged too — the link itself sits in the writable root and can be replaced — while the
+    resolved path is also tested, so a pin reaching the root through a symlinked parent is
+    still caught."""
     out = []
     roots = [os.path.realpath(r) for r in rw_roots]
     for raw in configured_ro:
         if not isinstance(raw, str):
             continue
-        p = os.path.realpath(os.path.expanduser(raw))
-        if os.path.lexists(p):
+        lexical = os.path.abspath(os.path.expanduser(raw))
+        if os.path.exists(lexical):
             continue
+        resolved = os.path.realpath(lexical)
         for r in roots:
-            if p == r or p.startswith(r + os.sep):
-                out.append((p, r))
+            if any(p == r or p.startswith(r + os.sep) for p in (lexical, resolved)):
+                out.append((lexical, r))
                 break
     return out
 
@@ -183,13 +225,13 @@ def project_root(projects: list[str]) -> str:
             "(run `git init` in the project directory first)")
     git_metadata_dirs([root])  # refuses a symlinked .git
     home = os.path.realpath(HOME)
-    if root == "/" or root == home or home.startswith(root + "/"):
+    if root == "/" or within(home, [root]):
         die(f"refusing to expose {root} read-write; run from inside a project directory")
     allowed = [os.path.realpath(os.path.expanduser(p)) for p in projects]
     for parent in allowed:
-        if parent == home or home.startswith(parent + "/"):
+        if within(home, [parent]):
             die(f"projects entry {parent} contains your home directory; list the directories that hold your projects, e.g. ~/src")
-    if not any(root == parent or root.startswith(parent + "/") for parent in allowed):
+    if not within(root, allowed):
         listed = ", ".join(allowed) or "none"
         die(f"{root} is not inside a projects directory (listed: {listed}); move it there or add its parent "
             f"to projects in {USER_CONFIG}")
@@ -226,12 +268,13 @@ def validate_hosts(hosts: list[str], what: str) -> None:
     """Host entries must be plain DNS names or '*.name' wildcards. They are written into
     Squid ACL files and dstdom_regex patterns, so anything that could inject a line or
     change the match meaning — whitespace, control characters, schemes, ports, a bare
-    leading dot — is refused at load rather than silently misparsed."""
+    leading dot, a trailing dot (the same host would match different ACL layers) — is
+    refused at load rather than silently misparsed."""
     for h in hosts:
         if (not isinstance(h, str) or not h or h != h.strip()
                 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in h)
-                or "/" in h or ":" in h or h.startswith(".") or h in ("*", "*.")):
-            die(f"invalid host {h!r} in {what} (expected 'name' or '*.name')")
+                or "/" in h or ":" in h or h.startswith(".") or h.endswith(".") or h in ("*", "*.")):
+            die(f"invalid host {h!r} in {what} (expected 'name' or '*.name', without a trailing dot)")
 
 
 def path_list(value, what: str) -> list[str]:
@@ -666,7 +709,25 @@ def report_runsc_failure(session: Path, verbose: bool) -> bool:
     return True
 
 
-def wait_for_child(child: subprocess.Popen, proxy_procs: list[subprocess.Popen], notes: list[str]) -> tuple[int, bool]:
+def stop_child(child: subprocess.Popen, backend: str) -> None:
+    """Stop the sandboxed child. bwrap's --die-with-parent makes SIGKILL sufficient, but runsc
+    spawns helper processes (sentry, gofers) that a bare SIGKILL can orphan: gVisor gets a
+    brief SIGTERM grace period first."""
+    if child.poll() is not None:
+        return
+    if backend == "gvisor":
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    child.kill()
+    child.wait()
+
+
+def wait_for_child(child: subprocess.Popen, proxy_procs: list[subprocess.Popen], notes: list[str],
+                   backend: str) -> tuple[int, bool]:
     """Waits for the sandboxed child. If a proxy process (Squid or its socat bridge) exits
     mid-session the agent would keep running with dead egress, so kill it instead:
     fail-closed process termination, not just fail-closed network. Forward bridges are not
@@ -678,8 +739,8 @@ def wait_for_child(child: subprocess.Popen, proxy_procs: list[subprocess.Popen],
         except subprocess.TimeoutExpired:
             if any(p.poll() is not None for p in proxy_procs):
                 notes.append("proxy died mid-session; agent killed (fail-closed)")
-                child.kill()
-                return child.wait(), True
+                stop_child(child, backend)
+                return child.returncode, True
         except KeyboardInterrupt:
             continue  # Ctrl-C reaches the sandboxed process too; wait for it to exit
 
@@ -703,7 +764,8 @@ def sweep_stale_sessions(runtime: str) -> None:
     or foreign pid, fresh directory), and a flock keeps concurrent launchers from sweeping
     each other. Windows has its own remove_stale_sessions()."""
     try:
-        fd = os.open(os.path.join(runtime, "agent-sandbox-sweep.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(os.path.join(runtime, "agent-sandbox-sweep.lock"),
+                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     except OSError:
         return
     try:
@@ -751,7 +813,8 @@ def run(argv: list[str]) -> int:
             die(f"unknown option {opt}\n{__doc__}")
     if inside_sandbox():
         die("already inside a sandbox session")
-    os.umask(0o077)  # session files (TLS keys, logs, BPF filters) are user-only from creation
+    old_umask = os.umask(0o077)  # session files (TLS keys, logs, BPF filters) are user-only
+    # from creation; restored before the agent starts so its own files keep the user's umask
 
     config = load_config()
     backend = backend or config.get("backend", "bwrap")
@@ -826,17 +889,20 @@ def run(argv: list[str]) -> int:
     # (its config and hooks run in your shell prompt, editor and `git push`), agent-sandbox
     # itself, and its config. A symlinked .git is refused (see git_metadata_dirs).
     git_dir = os.path.join(project, ".git")
-    extra_git_ro = git_metadata_dirs(grant_rw + config_rw + agent_rw)
+    # Include the project itself: a .git FILE's gitdir: target inside it must be pinned too.
+    extra_git_ro = git_metadata_dirs([project] + grant_rw + config_rw + agent_rw)
     read_only = (existing(path_list(config.get("read_only", []), "read_only")) + grant_ro + agent_ro
-                 + [git_dir, *extra_git_ro, str(ROOT)] + existing([str(USER_CONFIG)]))
-    devices = configured_devices(config, read_only)
+                 + [*extra_git_ro, str(ROOT)] + existing([str(USER_CONFIG)]))
+    devices = configured_devices(config, read_only, config_rw + grant_rw + agent_rw + [project])
     read_write = [(p, p) for p in config_rw + grant_rw + agent_rw] + private_dirs(path_list(config.get("private", []), "private"))
     # A configured read-only path that does not exist yet is skipped by existing() — but when
     # it sits inside a read-write root the agent can create it inside the sandbox, and the
     # host tool loads it later (hooks, MCP servers, guard plugins). Fail closed instead.
+    # USER_CONFIG is checked too: it is pinned only when it exists (existing() above).
     missing = creatable_pins(list(path_list(config.get("read_only", []), "read_only"))
                              + list(path_list(grant.get("read_only", []), "project read_only"))
-                             + agent_list(agent_grant, "read_only", agent),
+                             + agent_list(agent_grant, "read_only", agent)
+                             + [str(USER_CONFIG)],
                              config_rw + grant_rw + agent_rw + [project])
     if missing:
         die("configured read-only path(s) do not exist yet but are inside a read-write directory, so the "
@@ -886,7 +952,10 @@ def run(argv: list[str]) -> int:
     started = time.time()
     pass_fds, host_procs, status_r, code, platform, access_log = (), [], None, None, None, None
     child = None
-    landlock_enabled = backend == "bwrap" and bool(config.get("landlock", True))
+    landlock_cfg = config.get("landlock", True)
+    if not isinstance(landlock_cfg, bool):
+        die(f"landlock must be true or false (a boolean, not {landlock_cfg!r}) in {USER_CONFIG}")
+    landlock_enabled = backend == "bwrap" and landlock_cfg
     # SIGTERM/SIGHUP (terminal closed, session killed) must run the cleanup in finally: the
     # default action kills the process without running it, orphaning Squid/socat and leaving
     # the session directory (TLS keys, access log, gVisor bundle with env values) on disk.
@@ -919,11 +988,15 @@ def run(argv: list[str]) -> int:
             die("python3-seccomp is not installed: sudo apt install python3-seccomp")
         env["AGENT_SANDBOX_AGENT_SECCOMP"] = f"{INSIDE_SESSION}/agent-seccomp.bpf"
         if backend == "bwrap":
-            # sandbox_init reports Landlock's status on this pipe and closes it before the agent starts.
-            status_r, status_w = os.pipe()
-            pass_fds = (os.open(session / "seccomp.bpf", os.O_RDONLY), status_w)
-            env["AGENT_SANDBOX_STATUS_FD"] = str(status_w)
+            seccomp_fd = os.open(session / "seccomp.bpf", os.O_RDONLY)
             if landlock_enabled:
+                # sandbox_init reports Landlock's status on this pipe and closes it before the
+                # agent starts. Created only when Landlock runs: otherwise the fd and its env
+                # var would leak into the agent, which could forge the report's landlock field,
+                # hang the exit-time read by holding the fd open, or corrupt the report.
+                status_r, status_w = os.pipe()
+                pass_fds = (seccomp_fd, status_w)
+                env["AGENT_SANDBOX_STATUS_FD"] = str(status_w)
                 _, dirs = system_dirs()
                 # JSON, not os.pathsep-joined: a path containing ':' must not split into two rules.
                 env.update({
@@ -933,6 +1006,8 @@ def run(argv: list[str]) -> int:
                                                              *(dst for _, dst in read_write), *devices]),
                     "AGENT_SANDBOX_LANDLOCK_PORTS": json.dumps(tcp_ports),
                 })
+            else:
+                pass_fds = (seccomp_fd,)
             command = bwrap_command(cmd, cwd, project, read_write, read_only, devices, session, pass_fds[0])
         else:
             platform = gvisor_platform(config)
@@ -940,21 +1015,21 @@ def run(argv: list[str]) -> int:
         if verbose:
             detail = f" platform={platform}" if backend == "gvisor" else ""
             print(f"agent-sandbox: backend={backend}{detail} project={project} hosts={hosts}", file=sys.stderr)
+        os.umask(old_umask)  # the agent inherits the user's umask, not the launcher's 077
         child = subprocess.Popen(command, env=env, pass_fds=pass_fds)
         for fd in pass_fds:
             os.close(fd)
         # proxy_procs are Squid and its socat bridge; forward bridges are deliberately not
         # watched (losing one only removes a grant).
-        code, killed = wait_for_child(child, proxy_procs, notes)
+        code, killed = wait_for_child(child, proxy_procs, notes, backend)
         if not killed and backend == "gvisor" and code == 128 and report_runsc_failure(session, verbose):
             code = None  # gVisor never started the agent: nothing to report
             return 128
         return 128 - code if code < 0 else code
     except Terminated as t:
         # SIGTERM/SIGHUP: kill the sandbox, then let finally clean up and still write the report.
-        if child is not None and child.poll() is None:
-            child.kill()
-            child.wait()
+        if child is not None:
+            stop_child(child, backend)
         if child is not None:
             code = 128 + t.signum
             notes.append(f"launcher received signal {t.signum}; terminated the sandbox and cleaned up")
@@ -977,8 +1052,11 @@ def run(argv: list[str]) -> int:
             else:
                 landlock = "status unknown"
             if status_r is not None:
-                with os.fdopen(status_r) as status:
-                    landlock = json.loads(status.read() or "{}").get("landlock", landlock)
+                try:
+                    with os.fdopen(status_r) as status:
+                        landlock = json.loads(status.read() or "{}").get("landlock", landlock)
+                except (OSError, json.JSONDecodeError):
+                    pass  # keep the default: a corrupt status must not kill the report
             isolation = {
                 "landlock": landlock,
                 "seccomp": ("libseccomp BPF via bwrap" if backend == "bwrap" else "OCI profile in the gVisor Sentry") + "; no Unix sockets for the agent",
