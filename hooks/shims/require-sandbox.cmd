@@ -14,6 +14,11 @@ setlocal
 set "name=%~n0"
 set "shims=%~dp0"
 set "shims=%shims:~0,-1%"
+rem Capture PATH into p NOW, before delayed expansion is enabled: inside the
+rem delayed-expansion block, %PATH% would be expanded at parse time and any ! in
+rem the result would then be scanned as a delayed-expansion variable reference.
+rem Once stored in p, !p:...! reads the value without re-parsing ! inside it.
+set "p=;%PATH%;"
 if not defined AGENT_SANDBOX_SESSION goto refuse
 if not defined AGENT_SANDBOX_TOKEN_FILE goto refuse
 setlocal EnableDelayedExpansion
@@ -24,7 +29,6 @@ rem Inside the sandbox the token file is read-only; outside it is your own writa
 (type nul >>"!AGENT_SANDBOX_TOKEN_FILE!") 2>nul && goto refuse
 rem Strip the shim directory from PATH so the real agent is found; the replacement keeps
 rem the semicolon separators (replacing with nothing would glue the neighbours together).
-set "p=;!PATH!;"
 set "p=!p:;%shims%;=;!"
 set "p=!p:;%shims%\;=;!"
 for /f "delims=" %%P in ("!p:~1,-1!") do endlocal & set "PATH=%%P"

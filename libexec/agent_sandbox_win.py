@@ -137,14 +137,37 @@ def _gitdir_target(entry: str) -> str | None:
     return os.path.normpath(target)
 
 
+def _commondir_target(gitdir: str) -> str | None:
+    """Where a worktree's commondir file points (the common git dir), resolved against the
+    gitdir. None if there is no commondir file, it is a link/junction, or unparseable."""
+    entry = os.path.join(gitdir, "commondir")
+    if not os.path.isfile(entry) or os.path.islink(entry) or _is_junction_path(entry):
+        return None
+    try:
+        with open(entry, "r", errors="replace") as f:
+            line = f.readline(4096)
+    except OSError:
+        return None
+    target = line.strip()
+    if not target:
+        return None
+    if not os.path.isabs(target):
+        target = os.path.join(gitdir, target)
+    return os.path.normpath(target)
+
+
 def git_metadata_dirs(roots: list[str]) -> list[str]:
     """Pinned .git entries for read-write roots. A symlinked or junctioned .git is refused:
     the read-only grant follows the link, but the target stays writable at its real path
     inside the read-write tree, so pinning the link would not pin the metadata. A .git FILE
     (worktree, submodule) is only a pointer: its gitdir: target is pinned too when it
     resolves inside one of the read-write roots — outside them it is not mounted at all,
-    and pinning it would only widen what the sandbox can read."""
+    and pinning it would only widen what the sandbox can read. A gitdir: target that does
+    not exist yet but would resolve inside a writable root is refused: the agent could
+    create it in one session and host git would read it in the next. The same applies to
+    a worktree's commondir target."""
     out = []
+    real_roots = [os.path.realpath(r) for r in roots]
     for p in roots:
         entry = os.path.join(p, ".git")
         if os.path.islink(entry) or _is_junction_path(entry):
@@ -155,10 +178,26 @@ def git_metadata_dirs(roots: list[str]) -> list[str]:
             continue
         out.append(entry)
         target = _gitdir_target(entry)
-        if target and os.path.lexists(target):
+        if target:
             resolved = os.path.realpath(target)
-            if within(resolved, [os.path.realpath(r) for r in roots]):
-                out.append(resolved)
+            if within(resolved, real_roots):
+                if os.path.lexists(target):
+                    out.append(resolved)
+                    # A worktree's gitdir contains a commondir file pointing back to the common
+                    # git dir; pin that target too when it sits inside a writable root.
+                    common = _commondir_target(resolved)
+                    if common:
+                        common_resolved = os.path.realpath(common)
+                        if within(common_resolved, real_roots):
+                            if os.path.lexists(common):
+                                out.append(common_resolved)
+                            else:
+                                die(f"{entry} -> {target} has a commondir pointing to {common} which does not "
+                                    "exist yet but would be inside a writable root; create it on the host first.")
+                else:
+                    die(f"{entry} points to {target} which does not exist yet but would resolve inside a "
+                        "writable root; the agent could create it inside the sandbox and host git would read "
+                        "it later. Create the gitdir on the host first, or move it outside the writable tree.")
     return out
 
 

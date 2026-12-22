@@ -195,7 +195,12 @@ def _serve(port: int, sock: str) -> None:
         if len(children) >= MAX_RELAY_CHILDREN:
             client.close()  # at the cap: drop rather than fork without bound
             continue
-        pid = os.fork()
+        try:
+            pid = os.fork()
+        except OSError:
+            # RLIMIT_NPROC or similar: drop this one connection, keep the relay alive.
+            client.close()
+            continue
         if pid == 0:
             try:
                 listener.close()
