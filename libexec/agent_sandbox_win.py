@@ -137,10 +137,10 @@ def _gitdir_target(entry: str) -> str | None:
     return os.path.normpath(target)
 
 
-def _commondir_target(gitdir: str) -> str | None:
-    """Where a worktree's commondir file points (the common git dir), resolved against the
-    gitdir. None if there is no commondir file, it is a link/junction, or unparseable."""
-    entry = os.path.join(gitdir, "commondir")
+def _git_pointer_file(gitdir: str, name: str) -> str | None:
+    """Path stored in a single-line git metadata pointer file (commondir, gitdir), resolved
+    against gitdir. None if missing, a link/junction, or unparseable."""
+    entry = os.path.join(gitdir, name)
     if not os.path.isfile(entry) or os.path.islink(entry) or _is_junction_path(entry):
         return None
     try:
@@ -154,6 +154,12 @@ def _commondir_target(gitdir: str) -> str | None:
     if not os.path.isabs(target):
         target = os.path.join(gitdir, target)
     return os.path.normpath(target)
+
+
+def _commondir_target(gitdir: str) -> str | None:
+    """Where a worktree's commondir file points (the common git dir), resolved against the
+    gitdir. None if there is no commondir file, it is a link/junction, or unparseable."""
+    return _git_pointer_file(gitdir, "commondir")
 
 
 def git_metadata_dirs(roots: list[str]) -> list[str]:
@@ -277,17 +283,50 @@ def find_git(config: dict) -> str | None:
     return None
 
 
-def project_grant(config: dict, project: str) -> dict:
-    """Per-project overrides from [project."<path>"] in host config.toml (exact project-root match)."""
+def worktree_context(project: str, projects: list[str]) -> tuple[str | None, list[str]]:
+    """When project is a git worktree (.git is a file), verify the worktree <-> main repo
+    link in both directions and ensure both share a configured projects directory. Returns
+    (main_repo, [resolved_gitdir, resolved_common]) to pin read-only and inherit [project]
+    grants from, or (None, []) for a normal .git directory."""
+    entry = os.path.join(project, ".git")
+    if not os.path.isfile(entry):
+        return None, []
+    target = _gitdir_target(entry)
+    if target is None:
+        die(f"{entry} is a .git file without a valid gitdir: pointer")
+    if os.path.islink(target) or _is_junction_path(target) or not os.path.isdir(target):
+        die(f"{entry} points to {target} which is missing, a link, or not a directory")
+    resolved_gitdir = os.path.realpath(target)
+    common = _commondir_target(resolved_gitdir)
+    if common is None or os.path.islink(common) or _is_junction_path(common) or not os.path.isdir(common):
+        die(f"{entry} -> {resolved_gitdir} has a missing or invalid commondir; "
+            "refusing to launch from an unverified worktree or submodule")
+    resolved_common = os.path.realpath(common)
+    back = _git_pointer_file(resolved_gitdir, "gitdir")
+    if back is None or os.path.normcase(os.path.realpath(back)) != os.path.normcase(os.path.realpath(entry)):
+        die(f"{entry} -> {resolved_gitdir} is not registered back to {entry} in "
+            f"{os.path.join(resolved_gitdir, 'gitdir')}; refusing unverified worktree")
+    main_repo = os.path.dirname(resolved_common) if os.path.basename(resolved_common) == ".git" else resolved_common
+    allowed = [os.path.realpath(expand(p)) for p in projects]
+    if not any(within(project, [a]) and within(main_repo, [a]) for a in allowed):
+        die(f"worktree {project} and its main repository {main_repo} do not share a configured "
+            f"projects directory in {USER_CONFIG}; refusing to expose external git metadata")
+    return main_repo, [resolved_gitdir, resolved_common]
+
+
+def project_grant(config: dict, project: str, fallback: str | None = None) -> dict:
+    """Per-project overrides from [project."<path>"] in host config.toml (exact project-root
+    match, falling back to the main repository for a verified worktree)."""
     grants = config.get("project", {})
     if not isinstance(grants, dict):
         die("[project] in config.toml must be a table of project paths")
-    target = os.path.normcase(project)
-    for raw_path, grant in grants.items():
-        if os.path.normcase(os.path.realpath(expand(raw_path))) == target:
-            if not isinstance(grant, dict):
-                die(f"[project.{raw_path!r}] must be a table")
-            return grant
+    for candidate in (project, fallback) if fallback else (project,):
+        target = os.path.normcase(candidate)
+        for raw_path, grant in grants.items():
+            if os.path.normcase(os.path.realpath(expand(raw_path))) == target:
+                if not isinstance(grant, dict):
+                    die(f"[project.{raw_path!r}] must be a table")
+                return grant
     return {}
 
 
@@ -588,8 +627,9 @@ def run(argv: list[str]) -> int:
     if not isinstance(projects, list) or any(not isinstance(p, str) for p in projects):
         die("projects in config.toml must be an array of directory strings")
     project = project_root(projects)
+    main_repo, wt_git_ro = worktree_context(project, projects)
     report.GIT = find_git(config)  # host-side git for the report, trusted locations only
-    grant = project_grant(config, project)
+    grant = project_grant(config, project, main_repo)
     agents_cfg = config.get("agent", {})
     if not isinstance(agents_cfg, dict):
         die("[agent] in config.toml must be a table of per-agent tables, keyed by command basename")
@@ -671,7 +711,7 @@ def run(argv: list[str]) -> int:
     # git for the report), agent-sandbox itself, and its config. A read-only path inside a
     # read-write one wins (see config.windows.toml and the smoke test). A symlinked .git is
     # refused (see git_metadata_dirs).
-    git_ro = git_metadata_dirs([project] + grant_rw + config_rw + agent_rw)
+    git_ro = list(dict.fromkeys(git_metadata_dirs([project] + grant_rw + config_rw + agent_rw) + wt_git_ro))
     read_only = (existing(path_list(config.get("read_only", []), "read_only")) + grant_ro + agent_ro + git_ro
                  + [os.environ.get("SystemRoot", r"C:\Windows"), str(pub), str(ROOT)]
                  + existing([str(USER_CONFIG)]))

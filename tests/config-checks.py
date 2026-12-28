@@ -122,6 +122,42 @@ with tempfile.TemporaryDirectory(prefix="agent-sandbox-config-test-") as tmp:
         finally:
             os.chdir(cwd)
 
+        # --- worktree_context & project_grant fallback
+        src_root = tmp / label / "src"
+        other_root = tmp / label / "other"
+        main_repo = src_root / "main"
+        wt_dir = src_root / "main-wt"
+        wt_gitdir = main_repo / ".git" / "worktrees" / "main-wt"
+        wt_gitdir.mkdir(parents=True)
+        wt_dir.mkdir(parents=True)
+        (wt_dir / ".git").write_text(f"gitdir: {wt_gitdir}\n")
+        (wt_gitdir / "commondir").write_text("../..\n")
+        (wt_gitdir / "gitdir").write_text(f"{wt_dir / '.git'}\n")
+        check(f"{label}: worktree_context returns main repo and git metadata for verified worktree",
+              mod.worktree_context(str(wt_dir), [str(src_root)])
+              == (os.path.realpath(main_repo), [os.path.realpath(wt_gitdir), os.path.realpath(main_repo / ".git")]))
+        check(f"{label}: worktree_context returns (None, []) for normal .git directory",
+              mod.worktree_context(str(main_repo), [str(src_root)]) == (None, []))
+
+        cfg_wt = {"project": {str(main_repo): {"network": {"allow": ["example.com"]}}}}
+        check(f"{label}: project_grant falls back to main repo for a verified worktree",
+              mod.project_grant(cfg_wt, str(wt_dir), os.path.realpath(main_repo))
+              == {"network": {"allow": ["example.com"]}})
+        cfg_wt_override = {"project": {str(main_repo): {"a": 1}, str(wt_dir): {"a": 2}}}
+        check(f"{label}: project_grant prefers exact worktree match over main repo",
+              mod.project_grant(cfg_wt_override, str(wt_dir), os.path.realpath(main_repo)) == {"a": 2})
+
+        # Fail-closed cases: different projects root, missing back-pointer
+        other_wt = other_root / "other-wt"
+        other_wt.mkdir(parents=True)
+        (other_wt / ".git").write_text(f"gitdir: {wt_gitdir}\n")
+        (wt_gitdir / "gitdir").write_text(f"{other_wt / '.git'}\n")
+        check(f"{label}: worktree_context refuses worktree and main repo in different projects roots",
+              dies(lambda: mod.worktree_context(str(other_wt), [str(src_root), str(other_root)])))
+        (wt_gitdir / "gitdir").write_text(f"{other_wt / '.git'}\n")
+        check(f"{label}: worktree_context refuses mismatched back-pointer",
+              dies(lambda: mod.worktree_context(str(wt_dir), [str(src_root)])))
+
     # --- per-agent table helpers (per-agent read_write/read_only/pass_env scoping)
     for label, mod in (("linux", linux), ("windows", windows)):
         check(f"{label}: agent_list returns the list for a known key",
